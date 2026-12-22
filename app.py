@@ -76,7 +76,7 @@ MEDIA_RE = re.compile(
     re.I,
 )
 
-CLOUD_TG_RE = re.compile(
+TG_EXTRACT_RE = re.compile(
     r"(?:https?://(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]+)(?:\?[^\s'\"<>]*start=([A-Za-z0-9_\-]+))?|"
     r"tg://resolve\?[^\s'\"<>]*domain=([A-Za-z0-9_]+)(?:&amp;|&)?(?:start=([A-Za-z0-9_\-]+))?)",
     re.I,
@@ -191,14 +191,12 @@ def to_tg_deep_link(url: str) -> str:
         return url
     if url.startswith("tg://"):
         return url
-
-    m = CLOUD_TG_RE.search(url)
+    m = TG_EXTRACT_RE.search(url)
     if m:
         dom = m.group(1) or m.group(3)
         start = m.group(2) or m.group(4)
         if dom and dom.lower() not in ("share", "joinchat", "s"):
             return f"tg://resolve?domain={dom}&start={start}" if start else f"tg://resolve?domain={dom}"
-
     parsed = urlparse(url)
     host = (parsed.netloc or "").lower()
     if host in ("t.me", "www.t.me", "telegram.me", "telegram.dog"):
@@ -273,7 +271,6 @@ def _resolve_double_redirect(start_url: str, max_hops: int = 7) -> tuple[str, st
                 next_target = m.group(1)
 
         if not next_target:
-            # filesdl cloud/redirector pages often keep an explicit continue/get-link anchor
             for a in soup.select("a[href]"):
                 href = urljoin(cur_url, (a.get("href") or "").strip())
                 low = (a.get_text(" ", strip=True) + " " + href).lower()
@@ -670,7 +667,7 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
     if qkey in QUAL_CACHE and QUAL_CACHE[qkey].get("items"):
         return QUAL_CACHE[qkey]["items"]
 
-    html, final_url = _resolve_double_redirect(protector_url, max_hops=4)
+    html, final_url = _resolve_double_redirect(protector_url, max_hops=5)
     options = []
     seen = set()
     if html:
@@ -695,20 +692,20 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
     return QUAL_CACHE[qkey]["items"]
 
 
-def _extract_tg_resolve_from_html(html: str, base_url: str) -> list[str]:
-    out = []
+def _extract_tg_only(html: str, base_url: str) -> list[str]:
+    found = []
     seen = set()
     soup = BeautifulSoup(html or "", "html.parser")
+    blobs = [html or ""]
 
-    raw_blobs = [html or ""]
     for el in soup.select("a[href], button[data-href], button[data-url], [onclick], iframe[src]"):
         for attr in ("href", "data-href", "data-url", "onclick", "src"):
             val = el.get(attr)
             if val:
-                raw_blobs.append(urljoin(base_url, val))
+                blobs.append(urljoin(base_url, val))
 
-    for blob in raw_blobs:
-        for m in CLOUD_TG_RE.findall(blob):
+    for blob in blobs:
+        for m in TG_EXTRACT_RE.findall(blob):
             dom = m[0] or m[2]
             start = m[1] or m[3]
             if not dom or dom.lower() in ("share", "joinchat", "s"):
@@ -716,60 +713,49 @@ def _extract_tg_resolve_from_html(html: str, base_url: str) -> list[str]:
             deep = f"tg://resolve?domain={dom}&start={start}" if start else f"tg://resolve?domain={dom}"
             if deep not in seen:
                 seen.add(deep)
-                out.append(deep)
-    return out
+                found.append(deep)
+    return found
 
 
-def _resolve_cloud_to_telegram(qual_url: str, force_fresh: bool = False) -> tuple[list[str], str]:
-    collected = []
-    seen = set()
-    best_url = qual_url
-    tries = 4 if force_fresh else 2
-
-    for _ in range(tries):
-        html, landed = _resolve_double_redirect(qual_url, max_hops=7)
-        if landed:
-            best_url = landed
-        if html:
-            for link in _extract_tg_resolve_from_html(html, landed):
-                if link not in seen:
-                    seen.add(link)
-                    collected.append(link)
-            if collected:
-                break
-
-        parsed = urlparse(landed or qual_url)
-        if "filesdl" in parsed.netloc.lower() and parsed.path:
-            for host in ("new6.filesdl.top", "new1.filesdl.in"):
-                alt_url = f"https://{host}{parsed.path}"
-                h2, l2 = _resolve_double_redirect(alt_url, max_hops=5)
-                if h2:
-                    best_url = l2
-                    for link in _extract_tg_resolve_from_html(h2, l2):
-                        if link not in seen:
-                            seen.add(link)
-                            collected.append(link)
-                    if collected:
-                        break
-            if collected:
-                break
-
-    with_start = [u for u in collected if "start=" in u]
-    if with_start:
-        return with_start[:2], best_url
-    return collected[:2], best_url
-
-
-def scrape_final_telegram_links(qual_url: str, force_fresh: bool = False) -> tuple[list[str], str]:
+def silent_cut_to_telegram(qual_url: str) -> list[str]:
+    """2nd screenshot ke redirect/ad trap ko background me silently cut karke sirf Telegram button URL nikaalta hai."""
     _cleanup()
     fkey = _key("tg|" + qual_url)
-    if not force_fresh and fkey in FINAL_CACHE and FINAL_CACHE[fkey].get("items"):
-        return FINAL_CACHE[fkey]["items"], FINAL_CACHE[fkey].get("resolved_url", qual_url)
+    if fkey in FINAL_CACHE and FINAL_CACHE[fkey].get("items"):
+        return FINAL_CACHE[fkey]["items"]
 
-    targets, resolved_url = _resolve_cloud_to_telegram(qual_url, force_fresh=force_fresh)
-    if targets:
-        FINAL_CACHE[fkey] = {"ts": time.time(), "items": targets, "resolved_url": resolved_url}
-    return targets, resolved_url
+    links = []
+    seen = set()
+    candidates = [qual_url]
+    parsed = urlparse(qual_url)
+    if "filesdl" in parsed.netloc.lower() and parsed.path:
+        candidates.extend([
+            f"https://new6.filesdl.top{parsed.path}",
+            f"https://new1.filesdl.in{parsed.path}",
+        ])
+
+    for attempt in range(3):
+        for cand in candidates:
+            html, landed = _resolve_double_redirect(cand, max_hops=7)
+            if html:
+                for u in _extract_tg_only(html, landed):
+                    if u not in seen:
+                        seen.add(u)
+                        links.append(u)
+            if links:
+                break
+        if links:
+            break
+        time.sleep(0.25 * (attempt + 1))
+
+    with_start = [u for u in links if "start=" in u]
+    final_links = (with_start or links)[:2]
+
+    if not final_links and _is_http(qual_url):
+        final_links = [qual_url]
+
+    FINAL_CACHE[fkey] = {"ts": time.time(), "items": final_links}
+    return final_links
 
 
 def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
@@ -826,36 +812,6 @@ def _send_card_for_item(chat_id: int, message_id: int, skey: str, idx: int):
         except Exception:
             pass
     bot.send_message(chat_id, f"<b>{post['title']}</b>", reply_markup=kb)
-
-
-def _render_srv_view(c, pkey: str, ukey: str, idx: int, force_fresh: bool = False):
-    post = POST_CACHE.get(pkey) or (scrape_card(URL_STORE[pkey]) if pkey in URL_STORE else None)
-    q_url = URL_STORE.get(ukey)
-    if not q_url and post:
-        opts = scrape_qualities(post["protector_url"])
-        i = int(idx)
-        if i < len(opts):
-            q_url = opts[i][1]
-    if not q_url:
-        bot.answer_callback_query(c.id, "Link refresh karo.")
-        return
-
-    title = post["title"] if post else "Movie"
-    tg_links, _ = scrape_final_telegram_links(q_url, force_fresh=force_fresh)
-
-    kb = InlineKeyboardMarkup(row_width=1)
-    if tg_links:
-        for target in tg_links:
-            kb.add(InlineKeyboardButton("⬇️ Download Now", url=target))
-    else:
-        kb.add(InlineKeyboardButton("🔄 Resolve Telegram Link", callback_data=f"srvr|{pkey}|{ukey}|{idx}"))
-    kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
-
-    caption = f"<b>{title}</b>\nTelegram File:" if tg_links else f"<b>{title}</b>\nRedirect cut karo, retry dabao."
-    if c.message.photo:
-        bot.edit_message_caption(caption, c.message.chat.id, c.message.message_id, reply_markup=kb)
-    else:
-        bot.edit_message_text(caption, c.message.chat.id, c.message.message_id, reply_markup=kb)
 
 
 @bot.message_handler(commands=["start"])
@@ -936,12 +892,29 @@ def on_cb(c):
 
     elif cmd == "srv":
         _, pkey, ukey, idx = parts
-        _render_srv_view(c, pkey, ukey, int(idx), force_fresh=False)
+        post = POST_CACHE.get(pkey) or (scrape_card(URL_STORE[pkey]) if pkey in URL_STORE else None)
+        q_url = URL_STORE.get(ukey)
+        if not q_url and post:
+            opts = scrape_qualities(post["protector_url"])
+            i = int(idx)
+            if i < len(opts):
+                q_url = opts[i][1]
+        if not q_url:
+            bot.answer_callback_query(c.id, "Link refresh karo.")
+            return
 
-    elif cmd == "srvr":
-        _, pkey, ukey, idx = parts
-        bot.answer_callback_query(c.id, "Redirect cut ho raha hai...")
-        _render_srv_view(c, pkey, ukey, int(idx), force_fresh=True)
+        title = post["title"] if post else "Movie"
+        tg_links = silent_cut_to_telegram(q_url)
+
+        kb = InlineKeyboardMarkup(row_width=1)
+        for target in tg_links:
+            kb.add(InlineKeyboardButton("⬇️ Download Now", url=target))
+        kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
+
+        if c.message.photo:
+            bot.edit_message_caption(f"<b>{title}</b>\nDownload:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+        else:
+            bot.edit_message_text(f"<b>{title}</b>\nDownload:", c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "card":
         _, pkey, _ = parts
