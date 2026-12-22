@@ -117,7 +117,9 @@ def _clean_title(raw: str) -> str:
     t = " ".join((raw or "").split())
     t = re.sub(r"\s*\|\|\s*Go to HomePage.*$", "", t, flags=re.I)
     t = re.sub(r"\s*Official Website.*$", "", t, flags=re.I)
-    return t.strip()[:120] or "Title"
+    t = re.sub(r"\b(filmyfly|filmy4wap|filmy4web|moviesmod|vegamovies)(\.[a-z]+)?\b", "", t, flags=re.I)
+    t = re.sub(r"\s{2,}", " ", t).strip(" -|:")
+    return t[:120] or "Movie"
 
 
 def _is_junk(title: str, url: str) -> bool:
@@ -205,8 +207,7 @@ def _fetch(url: str, method: str = "GET", params=None, data=None, timeout: int =
     return None, url
 
 
-def _resolve_double_redirect(start_url: str, max_hops: int = 4) -> tuple[str, str]:
-    """2-step/multi-hop redirect cut karke final target HTML + URL nikaalta hai."""
+def _resolve_double_redirect(start_url: str, max_hops: int = 5) -> tuple[str, str]:
     cur_url = start_url
     html = ""
     visited = set()
@@ -561,6 +562,19 @@ def live_search(query: str) -> list[dict]:
     return items
 
 
+def _is_allowed_1080_quality(label: str) -> bool:
+    low = label.lower()
+    if any(x in low for x in ("2160p", "4k", "uhd", "8k")):
+        return False
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(gb|mb)", low)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2)
+        if unit == "gb" and val > 4.5:
+            return False
+    return any(x in low for x in ("480p", "720p", "1080p", "hd", "hevc", "mb", "gb", "download"))
+
+
 def scrape_card(post_url: str) -> dict:
     _cleanup()
     pkey = _key(post_url)
@@ -615,7 +629,7 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
     if qkey in QUAL_CACHE and QUAL_CACHE[qkey].get("items"):
         return QUAL_CACHE[qkey]["items"]
 
-    html, final_url = _resolve_double_redirect(protector_url, max_hops=3)
+    html, final_url = _resolve_double_redirect(protector_url, max_hops=4)
     options = []
     seen = set()
     if html:
@@ -632,7 +646,7 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
             low = label.lower()
             if any(k in low for k in ("login", "signup", "register", "home")):
                 continue
-            if any(k in low for k in ("mb", "gb", "480p", "720p", "1080p", "2160p", "hevc", "download", "watch")):
+            if _is_allowed_1080_quality(label):
                 seen.add(href)
                 options.append((label[:50], href))
 
@@ -640,45 +654,69 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
     return QUAL_CACHE[qkey]["items"]
 
 
-def scrape_final_servers(qual_url: str) -> list[tuple[str, str]]:
+def scrape_final_telegram_links(qual_url: str) -> list[tuple[str, str]]:
+    """Sirf Telegram File deep-links nikaalta hai (double-redirect cut karke)."""
     _cleanup()
     fkey = _key(qual_url)
     if fkey in FINAL_CACHE and FINAL_CACHE[fkey].get("items"):
         return FINAL_CACHE[fkey]["items"]
 
-    html, final_url = _resolve_double_redirect(qual_url, max_hops=4)
-    servers = []
+    html, final_url = _resolve_double_redirect(qual_url, max_hops=5)
+    tg_links = []
     seen = set()
+
+    if _is_http(final_url) and urlparse(final_url).netloc.lower() in ("t.me", "www.t.me", "telegram.me", "telegram.dog"):
+        deep = to_tg_deep_link(final_url)
+        tg_links.append(("⚡ Telegram File", deep))
+        seen.add(deep)
+
     if html:
         soup = BeautifulSoup(html, "html.parser")
         for a in soup.select("a[href]"):
             label = " ".join(a.get_text(" ", strip=True).split())
             href = urljoin(final_url, (a.get("href") or "").strip())
-            if not _is_http(href) or href in seen:
-                continue
             low = (label + " " + href).lower()
-            if any(k in low for k in ("t.me/", "telegram.me/", "telegram.dog/")):
+            if any(k in low for k in ("t.me/", "telegram.me/", "telegram.dog/", "telegram file")):
                 deep = to_tg_deep_link(href)
-                seen.add(deep)
-                servers.append((f"⚡ {label[:35] or 'Telegram File'}", deep))
-            elif any(k in low for k in ("pixeldrain", "hubcloud", "gdflix", "drivenext", "gofile", "buzz", "ultra fast", "download")):
-                seen.add(href)
-                servers.append((label[:40] or "Download", href))
+                if deep.startswith("tg://") and deep not in seen:
+                    seen.add(deep)
+                    tg_links.append((f"⚡ {label[:35] or 'Telegram File'}", deep))
 
-    if not servers and _is_http(final_url):
-        servers = [("⚡ Open Server", final_url)]
+        if not tg_links:
+            for m in re.findall(r"https?://(?:t\.me|telegram\.me|telegram\.dog)/[^\s'\"<>]+", html):
+                deep = to_tg_deep_link(m)
+                if deep.startswith("tg://") and deep not in seen:
+                    seen.add(deep)
+                    tg_links.append(("⚡ Telegram File", deep))
 
-    FINAL_CACHE[fkey] = {"ts": time.time(), "items": servers[:10]}
+    FINAL_CACHE[fkey] = {"ts": time.time(), "items": tg_links[:5]}
     return FINAL_CACHE[fkey]["items"]
 
 
-def _send_search_results(chat_id: int, query: str, edit_msg_id: int | None = None):
-    items = live_search(query)
+def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
+    done = threading.Event()
+    result_box = {"items": []}
+
+    def worker():
+        result_box["items"] = live_search(query)
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+
+    sec = 1
+    while not done.wait(timeout=1.0):
+        try:
+            bot.edit_message_text(f"Searching <b>{query}</b>... ({sec}s)", chat_id, edit_msg_id)
+        except Exception:
+            pass
+        sec += 1
+        if sec > 18:
+            break
+
+    items = result_box["items"]
     if not items:
-        if edit_msg_id:
-            bot.edit_message_text("Kuch nahi mila.", chat_id, edit_msg_id)
-        else:
-            bot.send_message(chat_id, "Kuch nahi mila.")
+        bot.edit_message_text("Kuch nahi mila.", chat_id, edit_msg_id)
         return
 
     skey = _key(f"s|{query.lower()}|{time.time()}")
@@ -687,10 +725,7 @@ def _send_search_results(chat_id: int, query: str, edit_msg_id: int | None = Non
     kb = InlineKeyboardMarkup(row_width=1)
     for i, it in enumerate(items):
         kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"open|{skey}|{i}"))
-    if edit_msg_id:
-        bot.edit_message_text(f"<b>{query}</b>", chat_id, edit_msg_id, reply_markup=kb)
-    else:
-        bot.send_message(chat_id, f"<b>{query}</b>", reply_markup=kb)
+    bot.edit_message_text(f"<b>{query}</b>", chat_id, edit_msg_id, reply_markup=kb)
 
 
 def _send_card_for_item(chat_id: int, message_id: int, skey: str, idx: int):
@@ -732,8 +767,8 @@ def on_search(m):
     query = m.text.strip()
     if not _guard_force_sub(m.from_user.id, m.chat.id, f"q:{query}", reply_to_id=m.message_id):
         return
-    wait = bot.reply_to(m, f"Searching <b>{query}</b>...")
-    _send_search_results(m.chat.id, query, edit_msg_id=wait.message_id)
+    wait = bot.reply_to(m, f"Searching <b>{query}</b>... (0s)")
+    _send_search_with_timer(m.chat.id, query, wait.message_id)
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -751,7 +786,9 @@ def on_cb(c):
             pass
         pending = PENDING_ACTION.pop(c.from_user.id, None)
         if pending and pending.startswith("q:"):
-            _send_search_results(c.message.chat.id, pending[2:])
+            q = pending[2:]
+            wait = bot.send_message(c.message.chat.id, f"Searching <b>{q}</b>... (0s)")
+            _send_search_with_timer(c.message.chat.id, q, wait.message_id)
         elif pending and pending.startswith("open|"):
             _, skey, idx = pending.split("|")
             _send_card_for_item(c.message.chat.id, c.message.message_id, skey, int(idx))
@@ -768,9 +805,7 @@ def on_cb(c):
 
     elif cmd == "qual":
         _, pkey, skey = parts
-        post = POST_CACHE.get(pkey)
-        if not post and pkey in URL_STORE:
-            post = scrape_card(URL_STORE[pkey])
+        post = POST_CACHE.get(pkey) or (scrape_card(URL_STORE[pkey]) if pkey in URL_STORE else None)
         if not post:
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
@@ -803,19 +838,20 @@ def on_cb(c):
         if not q_url:
             bot.answer_callback_query(c.id, "Link refresh karo.")
             return
-        title = post["title"] if post else "Download"
-        servers = scrape_final_servers(q_url)
+        title = post["title"] if post else "Movie"
+        tg_links = scrape_final_telegram_links(q_url)
 
         kb = InlineKeyboardMarkup(row_width=1)
-        for label, href in servers:
-            if href.startswith(("http://", "https://", "tg://")):
-                kb.add(InlineKeyboardButton(label, url=href))
+        for label, deep in tg_links:
+            kb.add(InlineKeyboardButton(label, url=deep))
+        if not tg_links:
+            kb.add(InlineKeyboardButton("⚡ Telegram File", url="tg://resolve?domain=filesdlb_bot"))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
 
         if c.message.photo:
-            bot.edit_message_caption(f"<b>{title}</b>\nServers:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(f"<b>{title}</b>\nTelegram File:", c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
-            bot.edit_message_text(f"<b>{title}</b>\nServers:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_text(f"<b>{title}</b>\nTelegram File:", c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "card":
         _, pkey, _ = parts
