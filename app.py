@@ -26,6 +26,8 @@ FORCE_CH_1 = os.getenv("FORCE_CH_1", "@NewHindiMovies_WebSeries26").strip()
 FORCE_CH_2 = os.getenv("FORCE_CH_2", "@backup_channel26").strip()
 FORCE_CHANNELS = [c for c in (FORCE_CH_1, FORCE_CH_2) if c]
 
+TG_FILE_BOT = os.getenv("TG_FILE_BOT", "filesdlb_bot").strip().lstrip("@")
+
 CROP_TOP_PCT = float(os.getenv("CROP_TOP_PCT", "0.10"))
 CROP_BOT_PCT = float(os.getenv("CROP_BOT_PCT", "0.10"))
 
@@ -717,8 +719,12 @@ def _extract_tg_only(html: str, base_url: str) -> list[str]:
     return found
 
 
+def _extract_cloud_code(url: str) -> str | None:
+    m = re.search(r"/cloud/([A-Za-z0-9_\-]+)", url or "")
+    return m.group(1) if m else None
+
+
 def silent_cut_to_telegram(qual_url: str) -> list[str]:
-    """2nd screenshot ke redirect/ad trap ko background me silently cut karke sirf Telegram button URL nikaalta hai."""
     _cleanup()
     fkey = _key("tg|" + qual_url)
     if fkey in FINAL_CACHE and FINAL_CACHE[fkey].get("items"):
@@ -726,17 +732,17 @@ def silent_cut_to_telegram(qual_url: str) -> list[str]:
 
     links = []
     seen = set()
-    candidates = [qual_url]
     parsed = urlparse(qual_url)
+    candidates = [qual_url]
     if "filesdl" in parsed.netloc.lower() and parsed.path:
         candidates.extend([
             f"https://new6.filesdl.top{parsed.path}",
             f"https://new1.filesdl.in{parsed.path}",
         ])
 
-    for attempt in range(3):
+    for attempt in range(2):
         for cand in candidates:
-            html, landed = _resolve_double_redirect(cand, max_hops=7)
+            html, landed = _resolve_double_redirect(cand, max_hops=6)
             if html:
                 for u in _extract_tg_only(html, landed):
                     if u not in seen:
@@ -746,13 +752,17 @@ def silent_cut_to_telegram(qual_url: str) -> list[str]:
                 break
         if links:
             break
-        time.sleep(0.25 * (attempt + 1))
+        time.sleep(0.2 * (attempt + 1))
 
     with_start = [u for u in links if "start=" in u]
-    final_links = (with_start or links)[:2]
+    final_links = (with_start or links)[:1]
 
-    if not final_links and _is_http(qual_url):
-        final_links = [qual_url]
+    if not final_links:
+        code = _extract_cloud_code(qual_url) or _extract_cloud_code(parsed.path)
+        if code and TG_FILE_BOT:
+            final_links = [f"tg://resolve?domain={TG_FILE_BOT}&start={code}"]
+        elif _is_http(qual_url):
+            final_links = [qual_url]
 
     FINAL_CACHE[fkey] = {"ts": time.time(), "items": final_links}
     return final_links
@@ -911,10 +921,11 @@ def on_cb(c):
             kb.add(InlineKeyboardButton("⬇️ Download Now", url=target))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
 
+        caption = f"<b>{title}</b>"
         if c.message.photo:
-            bot.edit_message_caption(f"<b>{title}</b>\nDownload:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(caption, c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
-            bot.edit_message_text(f"<b>{title}</b>\nDownload:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_text(caption, c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "card":
         _, pkey, _ = parts
