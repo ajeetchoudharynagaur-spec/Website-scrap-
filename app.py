@@ -76,6 +76,17 @@ MEDIA_RE = re.compile(
     re.I,
 )
 
+TG_START_RE = re.compile(
+    r"(?:https?://(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]+)\?[^\s'\"<>]*start=([A-Za-z0-9_\-]+)|"
+    r"tg://resolve\?[^\s'\"<>]*domain=([A-Za-z0-9_]+)[^\s'\"<>]*start=([A-Za-z0-9_\-]+))",
+    re.I,
+)
+
+TG_BOT_RE = re.compile(
+    r"https?://(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]+)(?:\?start=([A-Za-z0-9_\-]+))?",
+    re.I,
+)
+
 
 def _key(val: str) -> str:
     return str(abs(hash(val)) % 10**9)
@@ -181,16 +192,28 @@ def _guard_force_sub(user_id: int, chat_id: int, action_data: str, reply_to_id: 
 
 
 def to_tg_deep_link(url: str) -> str:
-    if not url or url.startswith("tg://"):
+    if not url:
         return url
+    if url.startswith("tg://"):
+        return url
+
+    m = TG_START_RE.search(url)
+    if m:
+        domain = m.group(1) or m.group(3)
+        start = m.group(2) or m.group(4)
+        return f"tg://resolve?domain={domain}&start={start}"
+
     parsed = urlparse(url)
     host = (parsed.netloc or "").lower()
     if host in ("t.me", "www.t.me", "telegram.me", "telegram.dog"):
-        path = parsed.path.strip("/")
-        if path and "/" not in path:
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts and parts[0].lower() != "s":
+            domain = parts[0]
             qs = parse_qs(parsed.query)
             start = qs.get("start", [None])[0]
-            return f"tg://resolve?domain={path}&start={start}" if start else f"tg://resolve?domain={path}"
+            if start:
+                return f"tg://resolve?domain={domain}&start={start}"
+            return f"tg://resolve?domain={domain}"
     return url
 
 
@@ -207,7 +230,7 @@ def _fetch(url: str, method: str = "GET", params=None, data=None, timeout: int =
     return None, url
 
 
-def _resolve_double_redirect(start_url: str, max_hops: int = 5) -> tuple[str, str]:
+def _resolve_double_redirect(start_url: str, max_hops: int = 6) -> tuple[str, str]:
     cur_url = start_url
     html = ""
     visited = set()
@@ -654,43 +677,63 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
     return QUAL_CACHE[qkey]["items"]
 
 
+def _extract_tg_payload_links(html: str, base_url: str) -> list[str]:
+    found = []
+    seen = set()
+
+    def add(raw_u: str):
+        deep = to_tg_deep_link(urljoin(base_url, raw_u.strip()))
+        if deep.startswith("tg://") and "start=" in deep and deep not in seen:
+            seen.add(deep)
+            found.append(deep)
+
+    soup = BeautifulSoup(html or "", "html.parser")
+    for el in soup.select("a[href], button[data-href], button[data-url], [onclick]"):
+        for attr in ("href", "data-href", "data-url", "onclick"):
+            val = el.get(attr)
+            if not val:
+                continue
+            for m in TG_START_RE.findall(val):
+                dom = m[0] or m[2]
+                st = m[1] or m[3]
+                if dom and st:
+                    add(f"tg://resolve?domain={dom}&start={st}")
+
+    for m in TG_START_RE.findall(html or ""):
+        dom = m[0] or m[2]
+        st = m[1] or m[3]
+        if dom and st:
+            add(f"tg://resolve?domain={dom}&start={st}")
+
+    if not found:
+        for bot_user, start_val in TG_BOT_RE.findall(html or ""):
+            if bot_user and start_val:
+                add(f"https://t.me/{bot_user}?start={start_val}")
+
+    return found
+
+
 def scrape_final_telegram_links(qual_url: str) -> list[tuple[str, str]]:
-    """Sirf Telegram File deep-links nikaalta hai (double-redirect cut karke)."""
     _cleanup()
     fkey = _key(qual_url)
     if fkey in FINAL_CACHE and FINAL_CACHE[fkey].get("items"):
         return FINAL_CACHE[fkey]["items"]
 
-    html, final_url = _resolve_double_redirect(qual_url, max_hops=5)
-    tg_links = []
-    seen = set()
+    html, final_url = _resolve_double_redirect(qual_url, max_hops=6)
+    payload_links = _extract_tg_payload_links(html, final_url)
 
-    if _is_http(final_url) and urlparse(final_url).netloc.lower() in ("t.me", "www.t.me", "telegram.me", "telegram.dog"):
-        deep = to_tg_deep_link(final_url)
-        tg_links.append(("⚡ Telegram File", deep))
-        seen.add(deep)
+    direct_deep = to_tg_deep_link(final_url)
+    if direct_deep.startswith("tg://") and "start=" in direct_deep and direct_deep not in payload_links:
+        payload_links.insert(0, direct_deep)
 
-    if html:
-        soup = BeautifulSoup(html, "html.parser")
-        for a in soup.select("a[href]"):
-            label = " ".join(a.get_text(" ", strip=True).split())
-            href = urljoin(final_url, (a.get("href") or "").strip())
-            low = (label + " " + href).lower()
-            if any(k in low for k in ("t.me/", "telegram.me/", "telegram.dog/", "telegram file")):
-                deep = to_tg_deep_link(href)
-                if deep.startswith("tg://") and deep not in seen:
-                    seen.add(deep)
-                    tg_links.append((f"⚡ {label[:35] or 'Telegram File'}", deep))
+    items = [("⬇️ Download Now", u) for u in payload_links[:5]]
+    if not items:
+        fallback_url = final_url if _is_http(final_url) else qual_url
+        if _is_http(fallback_url):
+            items = [("⬇️ Download Now", fallback_url)]
 
-        if not tg_links:
-            for m in re.findall(r"https?://(?:t\.me|telegram\.me|telegram\.dog)/[^\s'\"<>]+", html):
-                deep = to_tg_deep_link(m)
-                if deep.startswith("tg://") and deep not in seen:
-                    seen.add(deep)
-                    tg_links.append(("⚡ Telegram File", deep))
-
-    FINAL_CACHE[fkey] = {"ts": time.time(), "items": tg_links[:5]}
-    return FINAL_CACHE[fkey]["items"]
+    FINAL_CACHE[fkey] = {"ts": time.time(), "items": items}
+    return items
 
 
 def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
@@ -701,8 +744,7 @@ def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
         result_box["items"] = live_search(query)
         done.set()
 
-    t = threading.Thread(target=worker, daemon=True)
-    t.start()
+    threading.Thread(target=worker, daemon=True).start()
 
     sec = 1
     while not done.wait(timeout=1.0):
@@ -818,7 +860,7 @@ def on_cb(c):
             ukey = _remember_url(q_url)
             kb.add(InlineKeyboardButton(f"📦 {label}", callback_data=f"srv|{pkey}|{ukey}|{idx}"))
         if not options:
-            kb.add(InlineKeyboardButton("⬇️ Open", url=post["protector_url"]))
+            kb.add(InlineKeyboardButton("⬇️ Download Now", url=post["protector_url"]))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"card|{pkey}|{skey}"))
 
         if c.message.photo:
@@ -842,16 +884,16 @@ def on_cb(c):
         tg_links = scrape_final_telegram_links(q_url)
 
         kb = InlineKeyboardMarkup(row_width=1)
-        for label, deep in tg_links:
-            kb.add(InlineKeyboardButton(label, url=deep))
-        if not tg_links:
-            kb.add(InlineKeyboardButton("⚡ Telegram File", url="tg://resolve?domain=filesdlb_bot"))
+        for _, deep in tg_links:
+            kb.add(InlineKeyboardButton("⬇️ Download Now", url=deep))
+        if not tg_links and _is_http(q_url):
+            kb.add(InlineKeyboardButton("⬇️ Download Now", url=q_url))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
 
         if c.message.photo:
-            bot.edit_message_caption(f"<b>{title}</b>\nTelegram File:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(f"<b>{title}</b>\nDownload:", c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
-            bot.edit_message_text(f"<b>{title}</b>\nTelegram File:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_text(f"<b>{title}</b>\nDownload:", c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "card":
         _, pkey, _ = parts
