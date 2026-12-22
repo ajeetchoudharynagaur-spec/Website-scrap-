@@ -45,12 +45,13 @@ HEADERS = {
     "Referer": SITE_BASE + "/",
 }
 
-TTL = 1800
+TTL = 3600
 INDEX_TTL = 1800
 SEARCH_CACHE = {}
 POST_CACHE = {}
 QUAL_CACHE = {}
 FINAL_CACHE = {}
+URL_STORE = {}
 PENDING_ACTION = {}
 ARCHIVE_INDEX = {"ts": 0.0, "items": [], "building": False}
 INDEX_LOCK = threading.Lock()
@@ -78,6 +79,12 @@ MEDIA_RE = re.compile(
 
 def _key(val: str) -> str:
     return str(abs(hash(val)) % 10**9)
+
+
+def _remember_url(url: str) -> str:
+    k = _key("u|" + url)
+    URL_STORE[k] = url
+    return k
 
 
 def _cleanup():
@@ -196,6 +203,48 @@ def _fetch(url: str, method: str = "GET", params=None, data=None, timeout: int =
     except Exception:
         pass
     return None, url
+
+
+def _resolve_double_redirect(start_url: str, max_hops: int = 4) -> tuple[str, str]:
+    """2-step/multi-hop redirect cut karke final target HTML + URL nikaalta hai."""
+    cur_url = start_url
+    html = ""
+    visited = set()
+
+    for _ in range(max_hops):
+        if not _is_http(cur_url) or cur_url in visited:
+            break
+        visited.add(cur_url)
+        txt, landed = _fetch(cur_url, "GET", timeout=10)
+        if not txt:
+            break
+        html = txt
+        cur_url = landed
+
+        soup = BeautifulSoup(html, "html.parser")
+        next_target = None
+
+        meta = soup.select_one("meta[http-equiv='refresh' i]")
+        if meta and meta.get("content"):
+            m = re.search(r"url\s*=\s*['\"]?([^'\";>\s]+)", meta["content"], re.I)
+            if m:
+                next_target = urljoin(cur_url, m.group(1))
+
+        if not next_target:
+            m = re.search(
+                r"(?:window\.location(?:\.href)?|location\.replace)\s*=\s*['\"](https?://[^'\"]+)['\"]",
+                html,
+                re.I,
+            )
+            if m:
+                next_target = m.group(1)
+
+        if next_target and next_target not in visited:
+            cur_url = next_target
+            continue
+        break
+
+    return html, cur_url
 
 
 def _crop_poster_bytes(img_url: str) -> bytes | None:
@@ -515,6 +564,7 @@ def live_search(query: str) -> list[dict]:
 def scrape_card(post_url: str) -> dict:
     _cleanup()
     pkey = _key(post_url)
+    URL_STORE[pkey] = post_url
     if pkey in POST_CACHE:
         return POST_CACHE[pkey]
 
@@ -548,6 +598,7 @@ def scrape_card(post_url: str) -> dict:
                 break
 
     data = {
+        "ts": time.time(),
         "key": pkey,
         "url": final_url,
         "title": title,
@@ -561,10 +612,10 @@ def scrape_card(post_url: str) -> dict:
 def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
     _cleanup()
     qkey = _key(protector_url)
-    if qkey in QUAL_CACHE:
-        return QUAL_CACHE[qkey]
+    if qkey in QUAL_CACHE and QUAL_CACHE[qkey].get("items"):
+        return QUAL_CACHE[qkey]["items"]
 
-    html, final_url = _fetch(protector_url, "GET", timeout=12)
+    html, final_url = _resolve_double_redirect(protector_url, max_hops=3)
     options = []
     seen = set()
     if html:
@@ -581,21 +632,21 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
             low = label.lower()
             if any(k in low for k in ("login", "signup", "register", "home")):
                 continue
-            if any(k in low for k in ("mb", "gb", "480p", "720p", "1080p", "hevc", "download", "watch")):
+            if any(k in low for k in ("mb", "gb", "480p", "720p", "1080p", "2160p", "hevc", "download", "watch")):
                 seen.add(href)
                 options.append((label[:50], href))
 
-    QUAL_CACHE[qkey] = options[:10]
-    return QUAL_CACHE[qkey]
+    QUAL_CACHE[qkey] = {"ts": time.time(), "items": options[:10]}
+    return QUAL_CACHE[qkey]["items"]
 
 
 def scrape_final_servers(qual_url: str) -> list[tuple[str, str]]:
     _cleanup()
     fkey = _key(qual_url)
-    if fkey in FINAL_CACHE:
-        return FINAL_CACHE[fkey]
+    if fkey in FINAL_CACHE and FINAL_CACHE[fkey].get("items"):
+        return FINAL_CACHE[fkey]["items"]
 
-    html, final_url = _fetch(qual_url, "GET", timeout=12)
+    html, final_url = _resolve_double_redirect(qual_url, max_hops=4)
     servers = []
     seen = set()
     if html:
@@ -614,11 +665,32 @@ def scrape_final_servers(qual_url: str) -> list[tuple[str, str]]:
                 seen.add(href)
                 servers.append((label[:40] or "Download", href))
 
-    if not servers and _is_http(qual_url):
-        servers = [("Open Download", qual_url)]
+    if not servers and _is_http(final_url):
+        servers = [("⚡ Open Server", final_url)]
 
-    FINAL_CACHE[fkey] = servers[:10]
-    return FINAL_CACHE[fkey]
+    FINAL_CACHE[fkey] = {"ts": time.time(), "items": servers[:10]}
+    return FINAL_CACHE[fkey]["items"]
+
+
+def _send_search_results(chat_id: int, query: str, edit_msg_id: int | None = None):
+    items = live_search(query)
+    if not items:
+        if edit_msg_id:
+            bot.edit_message_text("Kuch nahi mila.", chat_id, edit_msg_id)
+        else:
+            bot.send_message(chat_id, "Kuch nahi mila.")
+        return
+
+    skey = _key(f"s|{query.lower()}|{time.time()}")
+    SEARCH_CACHE[skey] = {"ts": time.time(), "query": query, "items": items}
+
+    kb = InlineKeyboardMarkup(row_width=1)
+    for i, it in enumerate(items):
+        kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"open|{skey}|{i}"))
+    if edit_msg_id:
+        bot.edit_message_text(f"<b>{query}</b>", chat_id, edit_msg_id, reply_markup=kb)
+    else:
+        bot.send_message(chat_id, f"<b>{query}</b>", reply_markup=kb)
 
 
 def _send_card_for_item(chat_id: int, message_id: int, skey: str, idx: int):
@@ -661,18 +733,7 @@ def on_search(m):
     if not _guard_force_sub(m.from_user.id, m.chat.id, f"q:{query}", reply_to_id=m.message_id):
         return
     wait = bot.reply_to(m, f"Searching <b>{query}</b>...")
-    items = live_search(query)
-    if not items:
-        bot.edit_message_text("Kuch nahi mila.", wait.chat.id, wait.message_id)
-        return
-
-    skey = _key(f"s|{query.lower()}|{time.time()}")
-    SEARCH_CACHE[skey] = {"ts": time.time(), "query": query, "items": items}
-
-    kb = InlineKeyboardMarkup(row_width=1)
-    for i, it in enumerate(items):
-        kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"open|{skey}|{i}"))
-    bot.edit_message_text(f"<b>{query}</b>", wait.chat.id, wait.message_id, reply_markup=kb)
+    _send_search_results(m.chat.id, query, edit_msg_id=wait.message_id)
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -684,16 +745,16 @@ def on_cb(c):
             bot.answer_callback_query(c.id, "Pehle dono channels join karo.", show_alert=True)
             return
         bot.answer_callback_query(c.id, "Verified!")
+        try:
+            bot.delete_message(c.message.chat.id, c.message.message_id)
+        except Exception:
+            pass
         pending = PENDING_ACTION.pop(c.from_user.id, None)
         if pending and pending.startswith("q:"):
-            q = pending[2:]
-            items = live_search(q)
-            skey = _key(f"s|{q.lower()}|{time.time()}")
-            SEARCH_CACHE[skey] = {"ts": time.time(), "query": q, "items": items}
-            kb = InlineKeyboardMarkup(row_width=1)
-            for i, it in enumerate(items):
-                kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"open|{skey}|{i}"))
-            bot.send_message(c.message.chat.id, f"<b>{q}</b>", reply_markup=kb)
+            _send_search_results(c.message.chat.id, pending[2:])
+        elif pending and pending.startswith("open|"):
+            _, skey, idx = pending.split("|")
+            _send_card_for_item(c.message.chat.id, c.message.message_id, skey, int(idx))
         return
 
     parts = data.split("|")
@@ -701,24 +762,26 @@ def on_cb(c):
 
     if cmd == "open":
         _, skey, idx = parts
-        action_str = f"open|{skey}|{idx}"
-        if not _guard_force_sub(c.from_user.id, c.message.chat.id, action_str):
+        if not _guard_force_sub(c.from_user.id, c.message.chat.id, f"open|{skey}|{idx}"):
             return
         _send_card_for_item(c.message.chat.id, c.message.message_id, skey, int(idx))
 
     elif cmd == "qual":
         _, pkey, skey = parts
         post = POST_CACHE.get(pkey)
+        if not post and pkey in URL_STORE:
+            post = scrape_card(URL_STORE[pkey])
         if not post:
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
         options = scrape_qualities(post["protector_url"])
         qcache_id = _key(f"qlist|{pkey}")
-        QUAL_CACHE[qcache_id] = options
+        QUAL_CACHE[qcache_id] = {"ts": time.time(), "items": options, "title": post["title"]}
 
         kb = InlineKeyboardMarkup(row_width=1)
-        for idx, (label, _) in enumerate(options):
-            kb.add(InlineKeyboardButton(f"📦 {label}", callback_data=f"srv|{pkey}|{qcache_id}|{idx}"))
+        for idx, (label, q_url) in enumerate(options):
+            ukey = _remember_url(q_url)
+            kb.add(InlineKeyboardButton(f"📦 {label}", callback_data=f"srv|{pkey}|{ukey}|{idx}"))
         if not options:
             kb.add(InlineKeyboardButton("⬇️ Open", url=post["protector_url"]))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"card|{pkey}|{skey}"))
@@ -729,14 +792,18 @@ def on_cb(c):
             bot.edit_message_text(f"<b>{post['title']}</b>\nQuality / Size:", c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "srv":
-        _, pkey, qcache_id, idx = parts
+        _, pkey, ukey, idx = parts
         post = POST_CACHE.get(pkey)
-        options = QUAL_CACHE.get(qcache_id, [])
-        idx = int(idx)
-        if not post or idx >= len(options):
-            bot.answer_callback_query(c.id, "Dobara search karo.")
+        q_url = URL_STORE.get(ukey)
+        if not q_url and post:
+            opts = scrape_qualities(post["protector_url"])
+            i = int(idx)
+            if i < len(opts):
+                q_url = opts[i][1]
+        if not q_url:
+            bot.answer_callback_query(c.id, "Link refresh karo.")
             return
-        q_label, q_url = options[idx]
+        title = post["title"] if post else "Download"
         servers = scrape_final_servers(q_url)
 
         kb = InlineKeyboardMarkup(row_width=1)
@@ -745,15 +812,14 @@ def on_cb(c):
                 kb.add(InlineKeyboardButton(label, url=href))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
 
-        txt = f"<b>{post['title']}</b>\n{q_label}"
         if c.message.photo:
-            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(f"<b>{title}</b>\nServers:", c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
-            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_text(f"<b>{title}</b>\nServers:", c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "card":
         _, pkey, _ = parts
-        post = POST_CACHE.get(pkey)
+        post = POST_CACHE.get(pkey) or (scrape_card(URL_STORE[pkey]) if pkey in URL_STORE else None)
         if not post:
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
