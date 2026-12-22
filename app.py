@@ -14,6 +14,7 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMedia
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 SITE_BASE = os.environ["SITE_BASE"].strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "15"))
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 HEADERS = {
@@ -28,8 +29,8 @@ TTL = 3600
 INDEX_TTL = 1800
 SEARCH_CACHE = {}
 POST_CACHE = {}
-PLATFORM_CACHE = {}
-ARCHIVE_INDEX = {"ts": 0.0, "items": []}  # [{"title": ..., "url": ...}]
+FINAL_TG_CACHE = {}
+ARCHIVE_INDEX = {"ts": 0.0, "items": []}
 
 
 def _key(val: str) -> str:
@@ -38,7 +39,7 @@ def _key(val: str) -> str:
 
 def _cleanup():
     now = time.time()
-    for store in (SEARCH_CACHE, POST_CACHE, PLATFORM_CACHE):
+    for store in (SEARCH_CACHE, POST_CACHE, FINAL_TG_CACHE):
         for k in [k for k, v in store.items() if now - v.get("ts", 0) > TTL]:
             store.pop(k, None)
 
@@ -54,8 +55,10 @@ def _clean_title(raw: str) -> str:
     return t.strip()[:120] or "Movie"
 
 
-def to_tg_deep_link(url: str) -> str:
+def to_tg_deep_link(url: str) -> str | None:
     if not url:
+        return None
+    if url.startswith("tg://"):
         return url
     parsed = urlparse(url)
     host = (parsed.netloc or "").lower()
@@ -65,7 +68,7 @@ def to_tg_deep_link(url: str) -> str:
             qs = parse_qs(parsed.query)
             start = qs.get("start", [None])[0]
             return f"tg://resolve?domain={path}&start={start}" if start else f"tg://resolve?domain={path}"
-    return url
+    return None
 
 
 def _fetch_text(url: str, timeout: int = 12) -> str | None:
@@ -86,23 +89,43 @@ def _parse_xml_urls(xml_text: str):
             tag = elem.tag.split("}")[-1].lower()
             if tag == "loc" and elem.text:
                 locs.append(elem.text.strip())
-            elif tag in ("url", "entry"):
-                loc_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() == "loc"), None)
+            elif tag in ("url", "entry", "item"):
+                loc_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() in ("loc", "link")), None)
                 title_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() in ("title", "name")), None)
                 if loc_el and loc_el.text:
                     u = loc_el.text.strip()
                     title = _clean_title(title_el.text if title_el and title_el.text else u.split("/")[-1].replace("-", " "))
                     entries.append({"title": title, "url": u})
-            elif tag == "item":
-                link_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() == "link"), None)
-                title_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() == "title"), None)
-                if link_el and link_el.text:
-                    u = link_el.text.strip()
-                    title = _clean_title(title_el.text if title_el and title_el.text else "")
-                    entries.append({"title": title, "url": u})
     except Exception:
         pass
     return locs, entries
+
+
+def _find_next_page_url(soup: BeautifulSoup, current_url: str, seen_pages: set) -> str | None:
+    for sel in ("a[rel='next']", ".pagination a.next", ".nav-links a.next", "a.next", "a.page-numbers.next", ".pagination a", ".pager a"):
+        for a in soup.select(sel):
+            txt = " ".join(a.get_text(" ", strip=True).lower().split())
+            cls = " ".join(a.get("class") or []).lower()
+            rel = " ".join(a.get("rel") or []).lower()
+            if "next" in rel or "next" in cls or txt in ("next", "next »", "next page", "older posts", "»", ">"):
+                href = urljoin(current_url, (a.get("href") or "").strip())
+                if _is_http_url(href) and urlparse(href).netloc == urlparse(SITE_BASE).netloc and href not in seen_pages:
+                    return href
+
+    cur_match = re.search(r"(?:/page/|[\?&](?:paged|page)=)(\d+)", current_url)
+    next_num = (int(cur_match.group(1)) if cur_match else 1) + 1
+    candidates = [
+        re.sub(r"(/page/)\d+", rf"\g<1>{next_num}", current_url) if "/page/" in current_url else None,
+        f"{SITE_BASE}/page/{next_num}/",
+        f"{SITE_BASE}/?paged={next_num}",
+        f"{SITE_BASE}/?page={next_num}",
+    ]
+    for cand in candidates:
+        if cand and cand not in seen_pages:
+            html = _fetch_text(cand, timeout=10)
+            if html and ("<article" in html.lower() or "next" in html.lower() or "/movie" in html.lower()):
+                return cand
+    return None
 
 
 def build_archive_index(force: bool = False):
@@ -110,19 +133,17 @@ def build_archive_index(force: bool = False):
     if not force and ARCHIVE_INDEX["items"] and (now - ARCHIVE_INDEX["ts"]) < INDEX_TTL:
         return ARCHIVE_INDEX["items"]
 
-    collected = []
-    seen = set()
+    collected, seen_urls, seen_pages = [], set(), set()
 
     def add_item(title: str, href: str):
-        if not _is_http_url(href) or href in seen:
+        if not _is_http_url(href) or href in seen_urls:
             return
         low_u = href.lower()
         if any(x in low_u for x in ("/tag/", "/category/", "/page/", "wp-login", "feed", ".jpg", ".png", ".webp")):
             return
-        seen.add(href)
+        seen_urls.add(href)
         collected.append({"title": _clean_title(title), "url": href})
 
-    # 1. Feeds + Sitemaps
     seed_xmls = [
         f"{SITE_BASE}/feed/",
         f"{SITE_BASE}/feeds/posts/default?alt=rss",
@@ -131,7 +152,7 @@ def build_archive_index(force: bool = False):
     ]
     sub_sitemaps = []
     for sx in seed_xmls:
-        txt = _fetch_text(sx, timeout=12)
+        txt = _fetch_text(sx, timeout=10)
         if not txt:
             continue
         locs, entries = _parse_xml_urls(txt)
@@ -141,11 +162,10 @@ def build_archive_index(force: bool = False):
             if loc.endswith(".xml") and len(sub_sitemaps) < 8:
                 sub_sitemaps.append(loc)
             elif _is_http_url(loc):
-                slug_title = loc.rstrip("/").split("/")[-1].replace("-", " ")
-                add_item(slug_title, loc)
+                add_item(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
 
     for sub in sub_sitemaps:
-        txt = _fetch_text(sub, timeout=12)
+        txt = _fetch_text(sub, timeout=10)
         if not txt:
             continue
         locs, entries = _parse_xml_urls(txt)
@@ -155,21 +175,30 @@ def build_archive_index(force: bool = False):
             if not loc.endswith(".xml") and _is_http_url(loc):
                 add_item(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
 
-    # 2. Homepage + common archive paths fallback
-    for page_url in (SITE_BASE, f"{SITE_BASE}/movies/", f"{SITE_BASE}/web-series/"):
+    queue = [SITE_BASE]
+    pages_crawled = 0
+    while queue and pages_crawled < MAX_PAGES:
+        page_url = queue.pop(0)
+        if page_url in seen_pages:
+            continue
+        seen_pages.add(page_url)
         html = _fetch_text(page_url, timeout=12)
         if not html:
             continue
+        pages_crawled += 1
         soup = BeautifulSoup(html, "html.parser")
         for a in soup.select("article a[href], h2 a[href], h3 a[href], .post a[href], .movie a[href], a[href]"):
             href = urljoin(page_url, (a.get("href") or "").strip())
             txt = " ".join(a.get_text(" ", strip=True).split())
             if urlparse(href).netloc == urlparse(SITE_BASE).netloc and len(txt) >= 3:
                 add_item(txt, href)
+        nxt = _find_next_page_url(soup, page_url, seen_pages)
+        if nxt:
+            queue.append(nxt)
 
     if collected:
         ARCHIVE_INDEX["ts"] = now
-        ARCHIVE_INDEX["items"] = collected[:4000]
+        ARCHIVE_INDEX["items"] = collected[:5000]
     return ARCHIVE_INDEX["items"]
 
 
@@ -179,10 +208,7 @@ def _score_match(query: str, title: str, url: str) -> int:
         return 0
     hay = re.sub(r"[^a-z0-9\s]", " ", f"{title} {url}".lower())
     hay_tokens = set(hay.split())
-    score = 0
-    full_q = " ".join(q)
-    if full_q in hay:
-        score += 50
+    score = 50 if " ".join(q) in hay else 0
     matched = sum(1 for tok in q if tok in hay_tokens or tok in hay)
     if matched == len(q):
         score += 30
@@ -198,8 +224,6 @@ def scrape_search(query: str):
         return SEARCH_CACHE[cache_id]["items"]
 
     results_map = {}
-
-    # Direct search endpoints
     for ep in (
         f"{SITE_BASE}/?s={quote_plus(query)}",
         f"{SITE_BASE}/search?q={quote_plus(query)}",
@@ -215,19 +239,14 @@ def scrape_search(query: str):
             if not _is_http_url(href) or urlparse(href).netloc != urlparse(SITE_BASE).netloc:
                 continue
             sc = _score_match(query, title, href)
-            if sc >= 10:
-                prev = results_map.get(href)
-                if not prev or sc > prev["score"]:
-                    results_map[href] = {"title": title, "url": href, "score": sc}
+            if sc >= 10 and (href not in results_map or sc > results_map[href]["score"]):
+                results_map[href] = {"title": title, "url": href, "score": sc}
 
-    # Deep archive / sitemap / feed index search (har kone se)
-    index = build_archive_index()
-    for item in index:
+    for item in build_archive_index():
         sc = _score_match(query, item["title"], item["url"])
         if sc >= 10:
             href = item["url"]
-            prev = results_map.get(href)
-            if not prev or sc > prev["score"]:
+            if href not in results_map or sc > results_map[href]["score"]:
                 results_map[href] = {"title": item["title"], "url": href, "score": sc}
 
     ranked = sorted(results_map.values(), key=lambda x: x["score"], reverse=True)[:10]
@@ -236,16 +255,15 @@ def scrape_search(query: str):
     return items
 
 
-def _is_suggestion_movie_link(label: str, href: str, post_title: str) -> bool:
+def _is_suggestion_movie_link(label: str, href: str, post_url: str) -> bool:
     low = label.lower()
-    # Agar link mein kisi aur movie jaisa pattern hai (Year + Audio/UnCut) aur download/quality word nahi hai
-    has_dl_word = any(w in low for w in ("download", "480p", "720p", "1080p", "2160p", "4k", "hd", "watch", "server", "cloud", "telegram", "get link"))
+    has_dl_word = any(w in low for w in ("download", "480p", "720p", "1080p", "2160p", "4k", "hd", "telegram", "get link"))
     looks_like_movie_card = bool(re.search(r"\(\d{4}\)", low)) or any(
         w in low for w in ("dual audio", "uncut", "hindi +", "tamil", "telugu", "malayalam", "web series")
     )
     if looks_like_movie_card and not has_dl_word:
         return True
-    if urlparse(href).netloc == urlparse(SITE_BASE).netloc and href != post_title and looks_like_movie_card and not has_dl_word:
+    if urlparse(href).netloc == urlparse(SITE_BASE).netloc and href != post_url and looks_like_movie_card and not has_dl_word:
         return True
     return False
 
@@ -258,7 +276,7 @@ def scrape_post(post_url: str):
 
     html = _fetch_text(post_url, timeout=15)
     if not html:
-        raise RuntimeError("Page fetch failed")
+        raise RuntimeError("Fetch failed")
     soup = BeautifulSoup(html, "html.parser")
 
     h = soup.select_one("h1") or soup.title
@@ -272,11 +290,10 @@ def scrape_post(post_url: str):
     elif img and img.get("src"):
         thumb = urljoin(post_url, img["src"].strip())
 
-    skip_words = ("home", "privacy", "dmca", "contact", "about", "menu", "login", "join", "telegram channel", "request")
-    download_btns = []
+    skip_words = ("home", "privacy", "dmca", "contact", "about", "menu", "login", "join", "channel", "request")
+    top_qualities = []
     seen = set()
 
-    # Main content ke andar ke real download / quality buttons
     containers = soup.select("article, .entry-content, .post-body, .download-box, main") or [soup]
     for box in containers:
         for a in box.select("a[href]"):
@@ -285,21 +302,22 @@ def scrape_post(post_url: str):
             if not label or not _is_http_url(href) or href in seen:
                 continue
             low = label.lower()
-            if any(sw in low for sw in skip_words):
+            if any(sw in low for sw in skip_words) or _is_suggestion_movie_link(label, href, post_url):
                 continue
-            if _is_suggestion_movie_link(label, href, post_url):
-                continue
-            if any(k in low for k in ("download", "480p", "720p", "1080p", "2160p", "4k", "hevc", "hd", "episode", "season", "watch")):
+            if any(k in low for k in ("download", "480p", "720p", "1080p", "2160p", "4k", "hevc", "hd", "telegram")):
                 seen.add(href)
-                download_btns.append((label[:60], href))
+                top_qualities.append((label[:60], href))
+            if len(top_qualities) >= 3:
+                break
+        if len(top_qualities) >= 3:
+            break
 
-    # Agar page par sirf 1 main download button hai (jaise "Download 480p 720p 1080p [HD]"), toh wahi top par highlight hoga
     data = {
         "ts": time.time(),
         "url": post_url,
         "title": title,
         "thumb": thumb if _is_http_url(thumb or "") else None,
-        "downloads": download_btns[:10],
+        "qualities": top_qualities[:3],
     }
     POST_CACHE[pkey] = data
     return pkey, data
@@ -315,45 +333,39 @@ def _extract_redirect_fallback(html_text: str, base_url: str):
     return None
 
 
-def scrape_platforms(qual_url: str):
+def resolve_telegram_final_link(qual_url: str) -> str | None:
     _cleanup()
     ckey = _key(qual_url)
-    if ckey in PLATFORM_CACHE:
-        return PLATFORM_CACHE[ckey]["links"]
+    if ckey in FINAL_TG_CACHE:
+        return FINAL_TG_CACHE[ckey]["tg_url"]
 
-    tg_links, mirror_links, seen = [], [], set()
+    tg_url = to_tg_deep_link(qual_url)
 
-    def collect(html_text: str, base_url: str):
+    def scan_html(html_text: str, base_url: str):
         soup = BeautifulSoup(html_text, "html.parser")
         for a in soup.select("a[href]"):
-            label = " ".join(a.get_text(" ", strip=True).split())
             href = urljoin(base_url, (a.get("href") or "").strip())
-            if not _is_http_url(href) or href in seen:
-                continue
-            low = (label + " " + href).lower()
-            if "t.me/" in low or "telegram.me/" in low or "telegram.dog/" in low:
-                seen.add(href)
-                tg_links.append((f"⚡ {label[:35] or 'Telegram File'}", to_tg_deep_link(href)))
-            elif any(k in low for k in ("cloud", "hubcloud", "gdflix", "pixeldrain", "gofile", "drivenext", "mediafire", "buzz", "download")):
-                seen.add(href)
-                mirror_links.append((label[:35] or "Download", href))
+            deep = to_tg_deep_link(href)
+            if deep:
+                return deep
+        m = re.search(r'https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_]+\?start=[A-Za-z0-9_-]+', html_text)
+        return to_tg_deep_link(m.group(0)) if m else None
 
-    html = _fetch_text(qual_url, timeout=15)
-    if html:
-        collect(html, qual_url)
-        if not tg_links:
-            nxt = _extract_redirect_fallback(html, qual_url)
-            if _is_http_url(nxt):
-                html2 = _fetch_text(nxt, timeout=15)
-                if html2:
-                    collect(html2, nxt)
+    if not tg_url:
+        html = _fetch_text(qual_url, timeout=15)
+        if html:
+            tg_url = scan_html(html, qual_url)
+            if not tg_url:
+                nxt = _extract_redirect_fallback(html, qual_url)
+                if _is_http_url(nxt):
+                    tg_url = to_tg_deep_link(nxt)
+                    if not tg_url:
+                        html2 = _fetch_text(nxt, timeout=15)
+                        if html2:
+                            tg_url = scan_html(html2, nxt)
 
-    links = (tg_links + mirror_links)[:10]
-    if not links and _is_http_url(qual_url):
-        links = [("⚡ Open File", to_tg_deep_link(qual_url))]
-
-    PLATFORM_CACHE[ckey] = {"ts": time.time(), "links": links}
-    return links
+    FINAL_TG_CACHE[ckey] = {"ts": time.time(), "tg_url": tg_url}
+    return tg_url
 
 
 def kb_step1(pkey: str, skey: str):
@@ -363,21 +375,19 @@ def kb_step1(pkey: str, skey: str):
     return kb
 
 
-def kb_step2(pkey: str, skey: str, downloads: list):
+def kb_step2(pkey: str, skey: str, qualities: list):
     kb = InlineKeyboardMarkup(row_width=1)
-    for idx, (label, _) in enumerate(downloads):
+    for idx, (label, _) in enumerate(qualities[:3]):
         text = f"🔥 ⭐ {label} ⭐ 🔥" if idx == 0 else f"⬇️ {label}"
         kb.add(InlineKeyboardButton(text, callback_data=f"s3|{pkey}|{skey}|{idx}"))
     kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"s1|{pkey}|{skey}"))
     return kb
 
 
-def kb_step3(pkey: str, skey: str, links: list):
+def kb_step3(pkey: str, skey: str, tg_url: str | None):
     kb = InlineKeyboardMarkup(row_width=1)
-    for idx, (label, href) in enumerate(links):
-        if href.startswith(("http://", "https://", "tg://")):
-            btn_txt = f"🔥 {label} 🔥" if idx == 0 else label
-            kb.add(InlineKeyboardButton(btn_txt, url=href))
+    if tg_url:
+        kb.add(InlineKeyboardButton("🔥 ⚡ FINAL DOWNLOAD (TELEGRAM) ⚡ 🔥", url=tg_url))
     kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"s2|{pkey}|{skey}"))
     return kb
 
@@ -460,12 +470,12 @@ def on_cb(c):
         if not post:
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
-        downloads = post["downloads"]
-        txt = f"<b>{post['title']}</b>" if downloads else f"<b>{post['title']}</b>\nAvailable nahi hai."
+        quals = post["qualities"][:3]
+        txt = f"<b>{post['title']}</b>" if quals else f"<b>{post['title']}</b>\nAvailable nahi hai."
         if c.message.photo:
-            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step2(pkey, skey, downloads))
+            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step2(pkey, skey, quals))
         else:
-            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step2(pkey, skey, downloads))
+            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step2(pkey, skey, quals))
 
     elif cmd == "s3":
         _, pkey, skey, idx = parts
@@ -474,16 +484,16 @@ def on_cb(c):
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
         idx = int(idx)
-        if idx >= len(post["downloads"]):
+        if idx >= len(post["qualities"]):
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
-        label, qual_url = post["downloads"][idx]
-        links = scrape_platforms(qual_url)
-        txt = f"<b>{post['title']}</b>\n{label}"
+        label, qual_url = post["qualities"][idx]
+        tg_url = resolve_telegram_final_link(qual_url)
+        txt = f"<b>{post['title']}</b>\n{label}" if tg_url else f"<b>{post['title']}</b>\n{label}\nTelegram link nahi mila."
         if c.message.photo:
-            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, links))
+            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, tg_url))
         else:
-            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, links))
+            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, tg_url))
 
     elif cmd == "back":
         _, skey = parts
