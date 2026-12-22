@@ -2,7 +2,7 @@ import os
 import re
 import time
 import threading
-from urllib.parse import urljoin, quote_plus
+from urllib.parse import urljoin, quote_plus, urlparse, parse_qs
 
 import requests
 from bs4 import BeautifulSoup
@@ -24,9 +24,9 @@ HEADERS = {
 }
 
 TTL = 3600
-SEARCH_CACHE = {}   # key -> {"ts": float, "query": str, "items": list}
-POST_CACHE = {}     # pkey -> {"ts": float, "url": str, "title": str, "thumb": str|None, "details": str, "qualities": dict}
-PLATFORM_CACHE = {} # ckey -> {"ts": float, "links": list}
+SEARCH_CACHE = {}
+POST_CACHE = {}
+PLATFORM_CACHE = {}
 
 
 def _key(val: str) -> str:
@@ -36,13 +36,32 @@ def _key(val: str) -> str:
 def _cleanup():
     now = time.time()
     for store in (SEARCH_CACHE, POST_CACHE, PLATFORM_CACHE):
-        expired = [k for k, v in store.items() if now - v.get("ts", 0) > TTL]
-        for k in expired:
+        for k in [k for k, v in store.items() if now - v.get("ts", 0) > TTL]:
             store.pop(k, None)
 
 
 def _is_http_url(u: str) -> bool:
     return bool(u) and u.startswith(("http://", "https://"))
+
+
+def to_tg_deep_link(url: str) -> str:
+    """
+    https://t.me/botname?start=PAYLOAD -> tg://resolve?domain=botname&start=PAYLOAD
+    Browser load hi nahi hoga, seedha Telegram app open hoga.
+    """
+    if not url:
+        return url
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if host in ("t.me", "www.t.me", "telegram.me", "telegram.dog"):
+        path = parsed.path.strip("/")
+        if path and "/" not in path:
+            qs = parse_qs(parsed.query)
+            start = qs.get("start", [None])[0]
+            if start:
+                return f"tg://resolve?domain={path}&start={start}"
+            return f"tg://resolve?domain={path}"
+    return url
 
 
 def scrape_search(query: str):
@@ -73,7 +92,7 @@ def scrape_search(query: str):
                 if any(t in title.lower() for t in tokens):
                     seen.add(href)
                     items.append({"title": title[:120], "url": href})
-                if len(items) >= 6:
+                if len(items) >= 8:
                     break
             if items:
                 break
@@ -105,25 +124,29 @@ def scrape_post(post_url: str):
     elif img and img.get("src"):
         thumb = urljoin(post_url, img["src"].strip())
 
-    p = soup.select_one("article p, .entry-content p, .post-body p, p")
-    details = " ".join(p.get_text(" ", strip=True).split())[:220] if p else ""
-
-    qualities = {}
-    for a in soup.select("a[href]"):
-        txt = " ".join(a.get_text(" ", strip=True).split())
+    # Exact quality/download buttons jaise site par hain (custom 480/720/1080 template nahi)
+    qualities = []  # list of (label, href)
+    seen = set()
+    skip_words = ("home", "privacy", "dmca", "contact", "about", "menu", "login", "telegram channel", "join")
+    for a in soup.select("article a[href], .entry-content a[href], .post-body a[href], main a[href], a[href]"):
+        label = " ".join(a.get_text(" ", strip=True).split())
         href = urljoin(post_url, (a.get("href") or "").strip())
-        if not _is_http_url(href):
+        if not label or not _is_http_url(href) or href in seen:
             continue
-        for q in ("480p", "720p", "1080p", "2160p"):
-            if re.search(rf"\b{q}\b", txt, re.I) and q not in qualities:
-                qualities[q] = href
+        low = label.lower()
+        if any(sw in low for sw in skip_words):
+            continue
+        if any(k in low for k in ("480p", "720p", "1080p", "2160p", "4k", "hevc", "hd", "web-dl", "mb", "gb", "episode", "download", "season", "ep ")):
+            seen.add(href)
+            qualities.append((label[:55], href))
+        if len(qualities) >= 12:
+            break
 
     data = {
         "ts": time.time(),
         "url": post_url,
         "title": title,
         "thumb": thumb if _is_http_url(thumb or "") else None,
-        "details": details,
         "qualities": qualities,
     }
     POST_CACHE[pkey] = data
@@ -134,7 +157,10 @@ def _extract_redirect_fallback(html_text: str, base_url: str):
     meta = re.search(r'url=["\']?([^"\'>\s]+)', html_text, re.I)
     if meta:
         return urljoin(base_url, meta.group(1))
-    js_loc = re.search(r'(?:window\.location(?:\.href)?|location\.replace)\s*=\s*["\']([^"\']+)["\']', html_text, re.I)
+    js_loc = re.search(
+        r'(?:window\.location(?:\.href)?|location\.replace)\s*=\s*["\']([^"\']+)["\']',
+        html_text, re.I
+    )
     if js_loc:
         return urljoin(base_url, js_loc.group(1))
     return None
@@ -150,7 +176,7 @@ def scrape_platforms(qual_url: str):
     mirror_links = []
     seen = set()
 
-    def collect_from_html(html_text: str, base_url: str):
+    def collect(html_text: str, base_url: str):
         soup = BeautifulSoup(html_text, "html.parser")
         for a in soup.select("a[href]"):
             label = " ".join(a.get_text(" ", strip=True).split())
@@ -161,7 +187,8 @@ def scrape_platforms(qual_url: str):
             low = (label + " " + href).lower()
             if "t.me/" in low or "telegram.me/" in low or "telegram.dog/" in low:
                 seen.add(href)
-                tg_links.append((label[:35] or "Telegram File", href))
+                # Direct tg://resolve taaki browser mein ERR_CONNECTION_ABORTED na aaye
+                tg_links.append((label[:35] or "Telegram File", to_tg_deep_link(href)))
             elif any(k in low for k in (
                 "cloud", "hubcloud", "gdflix", "pixeldrain",
                 "gofile", "drivenext", "mediafire", "buzz", "download"
@@ -171,19 +198,18 @@ def scrape_platforms(qual_url: str):
 
     try:
         r = requests.get(qual_url, headers=HEADERS, timeout=15, allow_redirects=True)
-        collect_from_html(r.text, r.url)
-
+        collect(r.text, r.url)
         if not tg_links:
             nxt = _extract_redirect_fallback(r.text, r.url)
             if _is_http_url(nxt):
                 r2 = requests.get(nxt, headers=HEADERS, timeout=15, allow_redirects=True)
-                collect_from_html(r2.text, r2.url)
+                collect(r2.text, r2.url)
     except Exception:
         pass
 
     links = (tg_links + mirror_links)[:10]
     if not links and _is_http_url(qual_url):
-        links = [("Open Link", qual_url)]
+        links = [("Open Download", to_tg_deep_link(qual_url))]
 
     PLATFORM_CACHE[ckey] = {"ts": time.time(), "links": links}
     return links
@@ -192,30 +218,30 @@ def scrape_platforms(qual_url: str):
 def kb_step1(pkey: str, skey: str):
     kb = InlineKeyboardMarkup()
     kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"s2|{pkey}|{skey}"))
-    kb.add(InlineKeyboardButton("⬅️ Results", callback_data=f"back|{skey}"))
+    kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"back|{skey}"))
     return kb
 
 
-def kb_step2(pkey: str, skey: str, quals: list):
-    kb = InlineKeyboardMarkup(row_width=3)
-    if quals:
-        kb.add(*[InlineKeyboardButton(q, callback_data=f"s3|{pkey}|{skey}|{q}") for q in quals])
+def kb_step2(pkey: str, skey: str, qualities: list):
+    kb = InlineKeyboardMarkup(row_width=1)
+    for idx, (label, _) in enumerate(qualities):
+        kb.add(InlineKeyboardButton(label, callback_data=f"s3|{pkey}|{skey}|{idx}"))
     kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"s1|{pkey}|{skey}"))
     return kb
 
 
-def kb_step3(pkey: str, skey: str, q: str, links: list):
+def kb_step3(pkey: str, skey: str, links: list):
     kb = InlineKeyboardMarkup(row_width=1)
     for label, href in links:
-        if _is_http_url(href):
+        if href.startswith(("http://", "https://", "tg://")):
             kb.add(InlineKeyboardButton(label, url=href))
-    kb.add(InlineKeyboardButton("⬅️ Qualities", callback_data=f"s2|{pkey}|{skey}"))
+    kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"s2|{pkey}|{skey}"))
     return kb
 
 
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
-    bot.reply_to(m, "Movie का नाम लिखो, मैं वेबसाइट के आर्काइव से सर्च करके स्टेप्स दिखा दूंगा।")
+    bot.reply_to(m, "Movie ya Web Series ka naam bhejo.")
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
@@ -224,7 +250,7 @@ def on_search(m):
     wait = bot.reply_to(m, f"Searching <b>{query}</b>...")
     items = scrape_search(query)
     if not items:
-        bot.edit_message_text("कोई रिजल्ट नहीं मिला।", wait.chat.id, wait.message_id)
+        bot.edit_message_text("Koi result nahi mila.", wait.chat.id, wait.message_id)
         return
 
     skey = _key(f"list|{query.lower()}|{time.time()}")
@@ -233,7 +259,7 @@ def on_search(m):
     kb = InlineKeyboardMarkup(row_width=1)
     for i, it in enumerate(items):
         kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"pick|{skey}|{i}"))
-    bot.edit_message_text(f"<b>Results:</b> {query}", wait.chat.id, wait.message_id, reply_markup=kb)
+    bot.edit_message_text(f"<b>{query}</b> ke results:", wait.chat.id, wait.message_id, reply_markup=kb)
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -246,10 +272,10 @@ def on_cb(c):
         items = SEARCH_CACHE.get(skey, {}).get("items", [])
         idx = int(idx)
         if idx >= len(items):
-            bot.answer_callback_query(c.id, "Expired")
+            bot.answer_callback_query(c.id, "Expired, dobara search karo.")
             return
         pkey, post = scrape_post(items[idx]["url"])
-        cap = f"<b>{post['title']}</b>\n{post['details']}\n\n<b>Step 1/3</b>"
+        cap = f"<b>{post['title']}</b>"
         try:
             bot.delete_message(c.message.chat.id, c.message.message_id)
         except Exception:
@@ -266,9 +292,9 @@ def on_cb(c):
         _, pkey, skey = parts
         post = POST_CACHE.get(pkey)
         if not post:
-            bot.answer_callback_query(c.id, "Cache expire")
+            bot.answer_callback_query(c.id, "Expired, dobara search karo.")
             return
-        cap = f"<b>{post['title']}</b>\n{post['details']}\n\n<b>Step 1/3</b>"
+        cap = f"<b>{post['title']}</b>"
         if c.message.photo and post["thumb"]:
             bot.edit_message_media(
                 InputMediaPhoto(post["thumb"], caption=cap),
@@ -282,34 +308,38 @@ def on_cb(c):
         _, pkey, skey = parts
         post = POST_CACHE.get(pkey)
         if not post:
-            bot.answer_callback_query(c.id, "Cache expire")
+            bot.answer_callback_query(c.id, "Expired, dobara search karo.")
             return
-        quals = list(post["qualities"].keys())
-        txt = f"<b>{post['title']}</b>\n<b>Step 2/3:</b> Quality चुनो" if quals else f"<b>{post['title']}</b>\nQuality नहीं मिली।"
+        quals = post["qualities"]
+        txt = f"<b>{post['title']}</b>\nSelect option:" if quals else f"<b>{post['title']}</b>\nOptions nahi mile."
         if c.message.photo:
             bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step2(pkey, skey, quals))
         else:
             bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step2(pkey, skey, quals))
 
     elif cmd == "s3":
-        _, pkey, skey, q = parts
+        _, pkey, skey, idx = parts
         post = POST_CACHE.get(pkey)
-        qual_url = post["qualities"].get(q) if post else None
-        if not qual_url:
-            bot.answer_callback_query(c.id, "Link expire")
+        if not post:
+            bot.answer_callback_query(c.id, "Expired, dobara search karo.")
             return
+        idx = int(idx)
+        if idx >= len(post["qualities"]):
+            bot.answer_callback_query(c.id, "Expired, dobara search karo.")
+            return
+        label, qual_url = post["qualities"][idx]
         links = scrape_platforms(qual_url)
-        txt = f"<b>{post['title']}</b> ({q})\n<b>Step 3/3:</b> Platform चुनो"
+        txt = f"<b>{post['title']}</b>\n{label}"
         if c.message.photo:
-            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, q, links))
+            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, links))
         else:
-            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, q, links))
+            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb_step3(pkey, skey, links))
 
     elif cmd == "back":
         _, skey = parts
         sdata = SEARCH_CACHE.get(skey)
         if not sdata:
-            bot.answer_callback_query(c.id, "Cache expire")
+            bot.answer_callback_query(c.id, "Expired, dobara search karo.")
             return
         kb = InlineKeyboardMarkup(row_width=1)
         for i, it in enumerate(sdata["items"]):
@@ -318,7 +348,7 @@ def on_cb(c):
             bot.delete_message(c.message.chat.id, c.message.message_id)
         except Exception:
             pass
-        bot.send_message(c.message.chat.id, f"<b>Results:</b> {sdata['query']}", reply_markup=kb)
+        bot.send_message(c.message.chat.id, f"<b>{sdata['query']}</b> ke results:", reply_markup=kb)
 
 
 app = Flask(__name__)
