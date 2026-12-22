@@ -7,7 +7,7 @@ import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
-from urllib.parse import urljoin, quote_plus, urlparse
+from urllib.parse import urljoin, quote_plus, urlparse, parse_qs
 
 import requests
 from bs4 import BeautifulSoup
@@ -43,6 +43,12 @@ INDEX_LOCK = threading.Lock()
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
+JUNK_KEYWORDS = (
+    "how to", "how-to", "tutorial", "guide", "privacy", "dmca", "contact",
+    "about", "disclaimer", "join telegram", "telegram channel", "request",
+    "terms", "copyright", "faq", "support", "help", "login", "register",
+)
+
 
 def _key(val: str) -> str:
     return str(abs(hash(val)) % 10**9)
@@ -77,13 +83,39 @@ def _clean_title(raw: str) -> str:
     return t.strip()[:120] or "Movie"
 
 
+def _is_junk_page(title: str, url: str) -> bool:
+    low = f"{title} {url}".lower()
+    return any(j in low for j in JUNK_KEYWORDS)
+
+
+def to_tg_deep_link(url: str) -> str:
+    if not url or url.startswith("tg://"):
+        return url
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if host in ("t.me", "www.t.me", "telegram.me", "telegram.dog"):
+        path = parsed.path.strip("/")
+        if path and "/" not in path:
+            qs = parse_qs(parsed.query)
+            start = qs.get("start", [None])[0]
+            return f"tg://resolve?domain={path}&start={start}" if start else f"tg://resolve?domain={path}"
+    return url
+
+
 def _fetch_text(url: str, method: str = "GET", params=None, data=None, timeout: int = 7) -> str | None:
     try:
         if method.upper() == "POST":
-            r = SESSION.post(url, params=params, data=data, timeout=timeout, allow_redirects=True)
+            r = SESSION.post(url, params=params, data=data, timeout=timeout, allow_redirects=False)
         else:
-            r = SESSION.get(url, params=params, timeout=timeout, allow_redirects=True)
-        if r.status_code == 200 and r.text:
+            r = SESSION.get(url, params=params, timeout=timeout, allow_redirects=False)
+
+        if r.status_code in (301, 302, 303, 307, 308):
+            loc = urljoin(url, r.headers.get("Location", ""))
+            if not _same_host(loc):
+                return None
+            r = SESSION.get(loc, timeout=timeout, allow_redirects=True)
+
+        if r.status_code == 200 and r.text and _same_host(r.url):
             return r.text
     except Exception:
         pass
@@ -110,33 +142,33 @@ def _query_variants(query: str) -> list[str]:
 
 
 def _fuzzy_score(query: str, title: str, url: str) -> float:
+    if _is_junk_page(title, url):
+        return 0.0
     q_norm = " ".join(_norm_text(query).split())
     t_norm = " ".join(_norm_text(title).split())
     u_norm = " ".join(_norm_text(url.split("/")[-1].replace("-", " ")).split())
     if not q_norm:
         return 0.0
 
-    q_tokens = q_norm.split()
-    t_tokens = t_norm.split()
-    hay = f"{t_norm} {u_norm}"
+    q_tokens = [t for t in q_norm.split() if len(t) >= 2]
+    if not q_tokens:
+        return 0.0
 
-    score = 70.0 if q_norm in hay else 0.0
+    hay = f"{t_norm} {u_norm}"
+    hay_words = hay.split()
+
+    score = 100.0 if q_norm in hay else 0.0
+    matched = 0
     for tok in q_tokens:
         if tok in hay:
-            score += 20.0
-
-    for tok in q_tokens:
-        best_tok = max(
-            (SequenceMatcher(None, tok, cand).ratio() for cand in (t_tokens + u_norm.split())),
-            default=0.0,
-        )
-        if best_tok >= 0.72:
-            score += best_tok * 35.0
-
-    r_title = SequenceMatcher(None, q_norm, t_norm[: max(len(q_norm) + 8, 12)]).ratio()
-    r_slug = SequenceMatcher(None, q_norm, u_norm).ratio()
-    score += max(r_title, r_slug) * 40.0
-    return score
+            matched += 1
+            score += 40.0
+        else:
+            best_tok = max((SequenceMatcher(None, tok, w).ratio() for w in hay_words), default=0.0)
+            if best_tok >= 0.78:
+                matched += 1
+                score += best_tok * 30.0
+    return score if matched > 0 else 0.0
 
 
 def _collect_html_matches(html: str, base_url: str, variants: list[str], out: dict):
@@ -149,8 +181,10 @@ def _collect_html_matches(html: str, base_url: str, variants: list[str], out: di
         if any(x in low for x in ("/tag/", "/category/", "/page/", "wp-login", "feed", ".jpg", ".png", ".webp")):
             continue
         title = _clean_title(a.get_text(" ", strip=True))
+        if _is_junk_page(title, href):
+            continue
         sc = max(_fuzzy_score(v, title, href) for v in variants)
-        if sc >= 15.0 and (href not in out or sc > out[href]["score"]):
+        if sc >= 35.0 and (href not in out or sc > out[href]["score"]):
             out[href] = {"title": title, "url": href, "score": sc}
 
 
@@ -193,8 +227,11 @@ def build_archive_index(force: bool = False):
         low = href.lower()
         if any(x in low for x in ("/tag/", "/category/", "/page/", "wp-login", "feed", ".jpg", ".png", ".webp", ".css", ".js")):
             return
+        clean = _clean_title(title)
+        if _is_junk_page(clean, href):
+            return
         seen_urls.add(href)
-        items.append({"title": _clean_title(title), "url": href})
+        items.append({"title": clean, "url": href})
 
     sub_maps = []
     for sx in (
@@ -280,7 +317,6 @@ def live_search_movies(query: str) -> list[dict]:
     variants = _query_variants(query)
     found = {}
 
-    # 1. Parallel live search across endpoints + JSON APIs
     tasks = []
     for v in variants[:3]:
         q = quote_plus(v)
@@ -298,7 +334,8 @@ def live_search_movies(query: str) -> list[dict]:
             if not inp:
                 continue
             name = (inp.get("name") or "s").strip()
-            action = urljoin(SITE_BASE + "/", (form.get("action") or "").strip())
+            raw_action = (form.get("action") or "").strip()
+            action = urljoin(SITE_BASE + "/", raw_action)
             if not _same_host(action):
                 action = SITE_BASE + "/"
             method = (form.get("method") or "GET").strip().upper()
@@ -307,10 +344,7 @@ def live_search_movies(query: str) -> list[dict]:
             tasks.append((action, method, payload if method == "GET" else None, payload if method == "POST" else None, variants[0]))
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        fmap = {
-            pool.submit(_fetch_text, u, m, p, d, 6): (u, v)
-            for (u, m, p, d, v) in tasks
-        }
+        fmap = {pool.submit(_fetch_text, u, m, p, d, 6): (u, v) for (u, m, p, d, v) in tasks}
         for fut in as_completed(fmap, timeout=10):
             u, v = fmap[fut]
             try:
@@ -327,39 +361,30 @@ def live_search_movies(query: str) -> list[dict]:
                             href = row.get("url") or ""
                             title = _clean_title(row.get("title") or "")
                             sc = max(_fuzzy_score(x, title, href) for x in variants)
-                            if _is_http(href) and sc >= 15.0 and (href not in found or sc > found[href]["score"]):
+                            if _is_http(href) and sc >= 35.0 and (href not in found or sc > found[href]["score"]):
                                 found[href] = {"title": title, "url": href, "score": sc}
                     elif isinstance(js, dict):
                         for ent in js.get("feed", {}).get("entry", []):
                             href = next((lk.get("href") for lk in ent.get("link", []) if lk.get("rel") == "alternate"), "")
                             title = _clean_title((ent.get("title") or {}).get("$t") or "")
                             sc = max(_fuzzy_score(x, title, href) for x in variants)
-                            if _is_http(href) and sc >= 15.0 and (href not in found or sc > found[href]["score"]):
+                            if _is_http(href) and sc >= 35.0 and (href not in found or sc > found[href]["score"]):
                                 found[href] = {"title": title, "url": href, "score": sc}
                     continue
                 except Exception:
                     pass
             _collect_html_matches(txt, u, variants, found)
 
-    # 2. Cached archive fuzzy fallback (fast, non-blocking)
     archive = ARCHIVE_INDEX["items"]
     if archive:
         for it in archive:
             sc = max(_fuzzy_score(v, it["title"], it["url"]) for v in variants)
-            if sc >= 20.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
+            if sc >= 35.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
                 found[it["url"]] = {"title": it["title"], "url": it["url"], "score": sc}
     else:
         _trigger_background_index()
 
     ranked = sorted(found.values(), key=lambda x: x["score"], reverse=True)[:10]
-    if not ranked and archive:
-        scored_all = sorted(
-            archive,
-            key=lambda it: max(_fuzzy_score(v, it["title"], it["url"]) for v in variants),
-            reverse=True,
-        )
-        ranked = [{"title": it["title"], "url": it["url"], "score": 1.0} for it in scored_all[:5]]
-
     items = [{"title": r["title"], "url": r["url"]} for r in ranked]
     SEARCH_CACHE[q_norm] = {"ts": time.time(), "items": items}
     return items
@@ -389,16 +414,16 @@ def scrape_preview(post_url: str):
     skip = ("home", "privacy", "dmca", "contact", "about", "menu", "login", "join", "channel", "request")
     for a in soup.select("article a[href], .entry-content a[href], .post-body a[href], main a[href]"):
         label = " ".join(a.get_text(" ", strip=True).split())
-        href = urljoin(post_url, (a.get("href") or "").strip())
-        if not _is_http(href) or href in seen or not label:
+        href = to_tg_deep_link(urljoin(post_url, (a.get("href") or "").strip()))
+        if not href or not href.startswith(("http://", "https://", "tg://")) or href in seen or not label:
             continue
         low = label.lower()
         if any(s in low for s in skip):
             continue
-        if any(k in low for k in ("download", "get link", "watch", "server", "cloud", "file")):
+        if any(k in low for k in ("download", "get link", "watch", "server", "cloud", "file", "telegram")):
             seen.add(href)
             actions.append((label[:50], href))
-        if len(actions) >= 5:
+        if len(actions) >= 6:
             break
 
     data = {
@@ -422,6 +447,20 @@ def cmd_reindex(m):
     wait = bot.reply_to(m, "Syncing...")
     items = build_archive_index(force=True)
     bot.edit_message_text(f"Done: {len(items)}", wait.chat.id, wait.message_id)
+
+
+@bot.message_handler(commands=["debug"])
+def cmd_debug(m):
+    parts = m.text.split(maxsplit=1)
+    q = parts[1].strip() if len(parts) > 1 else "mirzapur"
+    lines = [f"Index: {len(ARCHIVE_INDEX['items'])}"]
+    for ep in (f"{SITE_BASE}/", f"{SITE_BASE}/?s={quote_plus(q)}", f"{SITE_BASE}/search?q={quote_plus(q)}"):
+        try:
+            r = SESSION.get(ep, timeout=7, allow_redirects=True)
+            lines.append(f"{ep} -> {r.status_code} | len={len(r.text)} | hit={q.lower() in r.text.lower()}")
+        except Exception as e:
+            lines.append(f"{ep} -> ERR: {e}")
+    bot.reply_to(m, "\n".join(lines))
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
