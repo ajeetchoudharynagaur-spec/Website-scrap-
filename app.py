@@ -1,10 +1,10 @@
+import io
 import os
 import re
 import sys
 import json
 import time
 import threading
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from urllib.parse import urljoin, quote_plus, urlparse, parse_qs
@@ -12,13 +12,20 @@ from urllib.parse import urljoin, quote_plus, urlparse, parse_qs
 import requests
 from bs4 import BeautifulSoup
 from flask import Flask
+from PIL import Image
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 SITE_BASE = os.getenv("SITE_BASE", "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "25"))
+
+FORCE_CH_1 = os.getenv("FORCE_CH_1", "@NewHindiMovies_WebSeries26").strip()
+FORCE_CH_2 = os.getenv("FORCE_CH_2", "@backup_channel26").strip()
+FORCE_CHANNELS = [c for c in (FORCE_CH_1, FORCE_CH_2) if c]
+
+CROP_TOP_PCT = float(os.getenv("CROP_TOP_PCT", "0.10"))
+CROP_BOT_PCT = float(os.getenv("CROP_BOT_PCT", "0.10"))
 
 if not BOT_TOKEN or not SITE_BASE:
     print("ERROR: BOT_TOKEN and SITE_BASE are required.", file=sys.stderr, flush=True)
@@ -37,11 +44,11 @@ HEADERS = {
 }
 
 TTL = 1800
-INDEX_TTL = 1800
 SEARCH_CACHE = {}
 POST_CACHE = {}
-ARCHIVE_INDEX = {"ts": 0.0, "items": [], "building": False}
-INDEX_LOCK = threading.Lock()
+QUAL_CACHE = {}
+FINAL_CACHE = {}
+PENDING_ACTION = {}
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
@@ -52,22 +59,10 @@ ASSET_EXTS = (
 )
 
 STOP_MARKERS = (
-    "search results for",
-    "how to download",
-    "how-to-download",
-    "disclaimer",
-    "privacy policy",
-    "dmca",
-    "contact",
-    "about us",
-    "terms",
-    "copyright",
-    "movie request",
-    "join our telegram",
-    "telegram channel",
-    "sitemap",
-    "login",
-    "register",
+    "search results for", "how to download", "how-to-download", "disclaimer",
+    "privacy policy", "dmca", "contact", "about us", "terms", "copyright",
+    "movie request", "join our telegram", "telegram channel", "sitemap",
+    "login", "register",
 )
 
 MEDIA_RE = re.compile(
@@ -82,7 +77,7 @@ def _key(val: str) -> str:
 
 def _cleanup():
     now = time.time()
-    for store in (SEARCH_CACHE, POST_CACHE):
+    for store in (SEARCH_CACHE, POST_CACHE, QUAL_CACHE, FINAL_CACHE):
         for k in [k for k, v in store.items() if now - v.get("ts", 0) > TTL]:
             store.pop(k, None)
 
@@ -125,6 +120,54 @@ def _is_junk(title: str, url: str) -> bool:
     return False
 
 
+def _channel_url(ch: str) -> str:
+    ch = ch.strip()
+    if ch.startswith(("http://", "https://")):
+        return ch
+    if ch.startswith("@"):
+        return f"https://t.me/{ch[1:]}"
+    if ch.lstrip("-").isdigit():
+        return f"https://t.me/{ch}"
+    return f"https://t.me/{ch}"
+
+
+def _check_force_sub(user_id: int) -> list[str]:
+    missing = []
+    for ch in FORCE_CHANNELS:
+        chat_ref = int(ch) if ch.lstrip("-").isdigit() else ch
+        try:
+            member = bot.get_chat_member(chat_ref, user_id)
+            if member.status in ("left", "kicked"):
+                missing.append(ch)
+        except Exception:
+            missing.append(ch)
+    return missing
+
+
+def _force_sub_markup(missing: list[str], retry_data: str = "retry_fsub") -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=1)
+    for idx, ch in enumerate(missing, start=1):
+        kb.add(InlineKeyboardButton(f"📢 Join Channel {idx}", url=_channel_url(ch)))
+    kb.add(InlineKeyboardButton("✅ Joined — Try Again", callback_data=retry_data))
+    return kb
+
+
+def _guard_force_sub(user_id: int, chat_id: int, action_data: str, reply_to_id: int | None = None) -> bool:
+    if not FORCE_CHANNELS:
+        return True
+    missing = _check_force_sub(user_id)
+    if not missing:
+        return True
+    PENDING_ACTION[user_id] = action_data
+    msg = "Aage badhne se pehle dono channels join karo."
+    kb = _force_sub_markup(missing, retry_data="retry_fsub")
+    if reply_to_id:
+        bot.send_message(chat_id, msg, reply_to_message_id=reply_to_id, reply_markup=kb)
+    else:
+        bot.send_message(chat_id, msg, reply_markup=kb)
+    return False
+
+
 def to_tg_deep_link(url: str) -> str:
     if not url or url.startswith("tg://"):
         return url
@@ -139,24 +182,36 @@ def to_tg_deep_link(url: str) -> str:
     return url
 
 
-def _fetch(url: str, method: str = "GET", params=None, data=None, timeout: int = 8) -> str | None:
+def _fetch(url: str, method: str = "GET", params=None, data=None, timeout: int = 10) -> tuple[str | None, str]:
     try:
         if method.upper() == "POST":
-            r = SESSION.post(url, params=params, data=data, timeout=timeout, allow_redirects=False)
+            r = SESSION.post(url, params=params, data=data, timeout=timeout, allow_redirects=True)
         else:
-            r = SESSION.get(url, params=params, timeout=timeout, allow_redirects=False)
-
-        if r.status_code in (301, 302, 303, 307, 308):
-            loc = urljoin(url, r.headers.get("Location", ""))
-            if not _same_host(loc):
-                return None
-            r = SESSION.get(loc, timeout=timeout, allow_redirects=True)
-
-        if r.status_code == 200 and r.text and _same_host(r.url):
-            return r.text
+            r = SESSION.get(url, params=params, timeout=timeout, allow_redirects=True)
+        if r.status_code == 200 and r.text:
+            return r.text, r.url
     except Exception:
         pass
-    return None
+    return None, url
+
+
+def _crop_poster_bytes(img_url: str) -> bytes | None:
+    try:
+        r = SESSION.get(img_url, timeout=10, allow_redirects=True)
+        if r.status_code != 200 or not r.content:
+            return None
+        im = Image.open(io.BytesIO(r.content)).convert("RGB")
+        w, h = im.size
+        top = int(h * max(0.0, min(CROP_TOP_PCT, 0.35)))
+        bot_cut = int(h * max(0.0, min(CROP_BOT_PCT, 0.35)))
+        if h - top - bot_cut > 80:
+            im = im.crop((0, top, w, h - bot_cut))
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=88)
+        out.seek(0)
+        return out.getvalue()
+    except Exception:
+        return None
 
 
 def _variants(query: str) -> list[str]:
@@ -250,126 +305,12 @@ def _extract_results(html: str, base_url: str, variants: list[str], out: dict):
         href = urljoin(base_url, (a.get("href") or "").strip())
         if not _is_http(href) or not _same_host(href) or _is_asset(href):
             continue
-        title = _clean_title(a.get_text(" ", strip=True) or href.rstrip("/").split("/")[-1].replace("-", " "))
+        title = _clean_title(a.get_text(" ", strip=True))
         if _is_junk(title, href):
             continue
         sc = max(_score(v, title, href) for v in variants)
         if sc >= 40.0 and (href not in out or sc > out[href]["score"]):
             out[href] = {"title": title, "url": href, "score": sc}
-
-
-def _parse_xml(xml_text: str):
-    locs, entries = [], []
-    try:
-        root = ET.fromstring(xml_text.encode("utf-8", errors="ignore"))
-        for elem in root.iter():
-            tag = elem.tag.split("}")[-1].lower()
-            if tag == "loc" and elem.text:
-                locs.append(elem.text.strip())
-            elif tag in ("url", "entry", "item"):
-                loc_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() in ("loc", "link")), None)
-                title_el = next((e for e in elem.iter() if e.tag.split("}")[-1].lower() in ("title", "name")), None)
-                if loc_el and loc_el.text:
-                    u = loc_el.text.strip()
-                    title = _clean_title(title_el.text if title_el and title_el.text else u.rstrip("/").split("/")[-1].replace("-", " "))
-                    entries.append({"title": title, "url": u})
-    except Exception:
-        pass
-    return locs, entries
-
-
-def build_archive_index(force: bool = False):
-    now = time.time()
-    if not force and ARCHIVE_INDEX["items"] and (now - ARCHIVE_INDEX["ts"]) < INDEX_TTL:
-        return ARCHIVE_INDEX["items"]
-
-    with INDEX_LOCK:
-        now = time.time()
-        if not force and ARCHIVE_INDEX["items"] and (now - ARCHIVE_INDEX["ts"]) < INDEX_TTL:
-            return ARCHIVE_INDEX["items"]
-        ARCHIVE_INDEX["building"] = True
-
-    items, seen_urls, seen_pages = [], set(), set()
-
-    def add(title: str, href: str):
-        if not _is_http(href) or _is_asset(href) or href in seen_urls:
-            return
-        clean = _clean_title(title)
-        if _is_junk(clean, href):
-            return
-        seen_urls.add(href)
-        items.append({"title": clean, "url": href})
-
-    sub_maps = []
-    for sx in (
-        f"{SITE_BASE}/feed/",
-        f"{SITE_BASE}/feeds/posts/default?alt=rss",
-        f"{SITE_BASE}/sitemap_index.xml",
-        f"{SITE_BASE}/sitemap.xml",
-        f"{SITE_BASE}/post-sitemap.xml",
-    ):
-        txt = _fetch(sx, "GET", timeout=7)
-        if not txt:
-            continue
-        locs, entries = _parse_xml(txt)
-        for ent in entries:
-            add(ent["title"], ent["url"])
-        for loc in locs:
-            if loc.endswith(".xml") and len(sub_maps) < 8:
-                sub_maps.append(loc)
-            elif _is_http(loc):
-                add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
-
-    for sub in sub_maps:
-        txt = _fetch(sub, "GET", timeout=7)
-        if not txt:
-            continue
-        locs, entries = _parse_xml(txt)
-        for ent in entries:
-            add(ent["title"], ent["url"])
-        for loc in locs:
-            if not loc.endswith(".xml") and _is_http(loc):
-                add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
-
-    queue = [SITE_BASE + "/"]
-    crawled = 0
-    while queue and crawled < MAX_PAGES:
-        page_url = queue.pop(0)
-        if page_url in seen_pages:
-            continue
-        seen_pages.add(page_url)
-        html = _fetch(page_url, "GET", timeout=7)
-        if not html:
-            continue
-        crawled += 1
-        soup = BeautifulSoup(html, "html.parser")
-        for a in soup.select("article a[href], h2 a[href], h3 a[href], .post a[href], .movie a[href], a[href]"):
-            href = urljoin(page_url, (a.get("href") or "").strip())
-            txt = " ".join(a.get_text(" ", strip=True).split())
-            if _same_host(href) and len(txt) >= 3:
-                add(txt, href)
-        for a in soup.select("a[rel='next'], a.next, .pagination a, .nav-links a, .page-numbers"):
-            t = " ".join(a.get_text(" ", strip=True).lower().split())
-            c = " ".join(a.get("class") or []).lower()
-            r = " ".join(a.get("rel") or []).lower()
-            if "next" in r or "next" in c or t in ("next", "next »", "next page", "older posts", "»", ">"):
-                h = urljoin(page_url, (a.get("href") or "").strip())
-                if _is_http(h) and _same_host(h) and h not in seen_pages:
-                    queue.append(h)
-                    break
-
-    with INDEX_LOCK:
-        if items:
-            ARCHIVE_INDEX["ts"] = time.time()
-            ARCHIVE_INDEX["items"] = items[:5000]
-        ARCHIVE_INDEX["building"] = False
-    return ARCHIVE_INDEX["items"]
-
-
-def _start_background_index():
-    if ARCHIVE_INDEX["building"]:
-        return
-    threading.Thread(target=build_archive_index, kwargs={"force": False}, daemon=True).start()
 
 
 def live_search(query: str) -> list[dict]:
@@ -382,18 +323,12 @@ def live_search(query: str) -> list[dict]:
     found = {}
     tasks = []
 
-    home_html = _fetch(SITE_BASE + "/", "GET", timeout=8) or ""
+    home_html, _ = _fetch(SITE_BASE + "/", "GET", timeout=8)
     if home_html:
         _extract_results(home_html, SITE_BASE + "/", variants, found)
         for v in variants[:2]:
             for action, method, params in _extract_forms(home_html, SITE_BASE + "/", v)[:3]:
-                tasks.append((
-                    action,
-                    method,
-                    params if method == "GET" else None,
-                    params if method == "POST" else None,
-                    action,
-                ))
+                tasks.append((action, method, params if method == "GET" else None, params if method == "POST" else None, action))
 
     for v in variants[:3]:
         q = quote_plus(v)
@@ -411,12 +346,11 @@ def live_search(query: str) -> list[dict]:
         for fut in as_completed(fmap, timeout=10):
             base = fmap[fut]
             try:
-                txt = fut.result()
+                txt, _ = fut.result()
             except Exception:
                 continue
             if not txt:
                 continue
-
             stripped = txt.lstrip()
             if stripped.startswith(("{", "[")):
                 try:
@@ -440,18 +374,7 @@ def live_search(query: str) -> list[dict]:
                     continue
                 except Exception:
                     pass
-
             _extract_results(txt, base, variants, found)
-
-    # Always merge archive/sitemap/pagination index so off-homepage uploads are still found
-    archive = ARCHIVE_INDEX["items"]
-    if not archive and not ARCHIVE_INDEX["building"]:
-        archive = build_archive_index(force=False)
-
-    for it in archive:
-        sc = max(_score(v, it["title"], it["url"]) for v in variants)
-        if sc >= 35.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
-            found[it["url"]] = {"title": it["title"], "url": it["url"], "score": sc}
 
     ranked = sorted(found.values(), key=lambda x: x["score"], reverse=True)[:10]
     items = [{"title": r["title"], "url": r["url"]} for r in ranked]
@@ -461,11 +384,13 @@ def live_search(query: str) -> list[dict]:
 
 
 def scrape_card(post_url: str) -> dict:
+    _cleanup()
     pkey = _key(post_url)
     if pkey in POST_CACHE:
         return POST_CACHE[pkey]
 
-    html = _fetch(post_url, "GET", timeout=8) or ""
+    html, final_url = _fetch(post_url, "GET", timeout=10)
+    html = html or ""
     soup = BeautifulSoup(html, "html.parser")
 
     h = soup.select_one("h1") or soup.title
@@ -473,38 +398,122 @@ def scrape_card(post_url: str) -> dict:
 
     og = soup.select_one("meta[property='og:image']")
     img = soup.select_one("article img[src], .post-body img[src], .entry-content img[src], main img[src]")
-    thumb = None
+    thumb_url = None
     if og and og.get("content"):
-        thumb = urljoin(post_url, og["content"].strip())
+        thumb_url = urljoin(final_url, og["content"].strip())
     elif img and img.get("src"):
-        thumb = urljoin(post_url, img["src"].strip())
+        thumb_url = urljoin(final_url, img["src"].strip())
 
-    actions = []
-    seen = set()
-    for a in soup.select("article a[href], .entry-content a[href], .post-body a[href], main a[href]"):
-        href = to_tg_deep_link(urljoin(post_url, (a.get("href") or "").strip()))
-        if not href or not href.startswith(("http://", "https://", "tg://")) or href in seen:
-            continue
-        if href.startswith(("http://", "https://")) and _is_asset(href):
-            continue
+    cropped = _crop_poster_bytes(thumb_url) if _is_http(thumb_url or "") else None
+
+    protector_url = None
+    for a in soup.select("a[href]"):
         label = " ".join(a.get_text(" ", strip=True).split())
-        if not label or _is_junk(label, href):
+        href = urljoin(final_url, (a.get("href") or "").strip())
+        if not _is_http(href):
             continue
-        if any(k in label.lower() for k in ("download", "get link", "watch", "server", "cloud", "file", "telegram", "480p", "720p", "1080p", "t.me")):
-            seen.add(href)
-            actions.append((label[:55], href))
-        if len(actions) >= 8:
-            break
+        low = (label + " " + href).lower()
+        if any(k in low for k in ("linkmake", "download", "get link", "480p", "720p", "1080p")):
+            if not _same_host(href) or "linkmake" in low or "download" in low:
+                protector_url = href
+                break
 
     data = {
         "key": pkey,
-        "url": post_url,
+        "url": final_url,
         "title": title,
-        "thumb": thumb if _is_http(thumb or "") else None,
-        "actions": actions,
+        "cropped_thumb": cropped,
+        "protector_url": protector_url or final_url,
     }
     POST_CACHE[pkey] = data
     return data
+
+
+def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
+    """2nd screenshot (linkmake.in): quality/size buttons bot ke andar nikalta hai."""
+    _cleanup()
+    qkey = _key(protector_url)
+    if qkey in QUAL_CACHE:
+        return QUAL_CACHE[qkey]
+
+    html, final_url = _fetch(protector_url, "GET", timeout=12)
+    options = []
+    seen = set()
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.select("a[href], button[data-href], button[onclick]"):
+            label = " ".join(a.get_text(" ", strip=True).split())
+            href = (a.get("href") or a.get("data-href") or "").strip()
+            if not href and a.get("onclick"):
+                m = re.search(r"https?://[^\s'\"]+", a.get("onclick"))
+                href = m.group(0) if m else ""
+            href = urljoin(final_url, href)
+            if not _is_http(href) or href in seen or not label:
+                continue
+            low = label.lower()
+            if any(k in low for k in ("login", "signup", "register", "home")):
+                continue
+            if any(k in low for k in ("mb", "gb", "480p", "720p", "1080p", "hevc", "download", "watch")):
+                seen.add(href)
+                options.append((label[:50], href))
+
+    QUAL_CACHE[qkey] = options[:10]
+    return QUAL_CACHE[qkey]
+
+
+def scrape_final_servers(qual_url: str) -> list[tuple[str, str]]:
+    """3rd screenshot (filesdl.top): Pixeldrain, HubCloud, GDFLIX, Telegram File bot ke andar."""
+    _cleanup()
+    fkey = _key(qual_url)
+    if fkey in FINAL_CACHE:
+        return FINAL_CACHE[fkey]
+
+    html, final_url = _fetch(qual_url, "GET", timeout=12)
+    servers = []
+    seen = set()
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.select("a[href]"):
+            label = " ".join(a.get_text(" ", strip=True).split())
+            href = urljoin(final_url, (a.get("href") or "").strip())
+            if not _is_http(href) or href in seen:
+                continue
+            low = (label + " " + href).lower()
+            if any(k in low for k in ("t.me/", "telegram.me/", "telegram.dog/")):
+                deep = to_tg_deep_link(href)
+                seen.add(deep)
+                servers.append((f"⚡ {label[:35] or 'Telegram File'}", deep))
+            elif any(k in low for k in ("pixeldrain", "hubcloud", "gdflix", "drivenext", "gofile", "buzz", "ultra fast", "download")):
+                seen.add(href)
+                servers.append((label[:40] or "Download", href))
+
+    if not servers and _is_http(qual_url):
+        servers = [("Open Download", qual_url)]
+
+    FINAL_CACHE[fkey] = servers[:10]
+    return FINAL_CACHE[fkey]
+
+
+def _send_card_for_item(chat_id: int, message_id: int, skey: str, idx: int):
+    items = SEARCH_CACHE.get(skey, {}).get("items", [])
+    if idx >= len(items):
+        bot.send_message(chat_id, "Dobara search karo.")
+        return
+    post = scrape_card(items[idx]["url"])
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"qual|{post['key']}|{skey}"))
+    kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"back|{skey}"))
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass
+    if post["cropped_thumb"]:
+        try:
+            bot.send_photo(chat_id, io.BytesIO(post["cropped_thumb"]), caption=f"<b>{post['title']}</b>", reply_markup=kb)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, f"<b>{post['title']}</b>", reply_markup=kb)
 
 
 @bot.message_handler(commands=["start"])
@@ -512,30 +521,11 @@ def cmd_start(m):
     bot.reply_to(m, "Naam bhejo.")
 
 
-@bot.message_handler(commands=["reindex"])
-def cmd_reindex(m):
-    wait = bot.reply_to(m, "Syncing...")
-    items = build_archive_index(force=True)
-    bot.edit_message_text(f"Done: {len(items)}", wait.chat.id, wait.message_id)
-
-
-@bot.message_handler(commands=["debug"])
-def cmd_debug(m):
-    parts = m.text.split(maxsplit=1)
-    q = parts[1].strip() if len(parts) > 1 else "toxic"
-    lines = [f"Index: {len(ARCHIVE_INDEX['items'])}"]
-    for ep in (SITE_BASE + "/", f"{SITE_BASE}/search.php?q={quote_plus(q)}", f"{SITE_BASE}/?s={quote_plus(q)}"):
-        try:
-            r = SESSION.get(ep, timeout=7, allow_redirects=True)
-            lines.append(f"{ep} -> {r.status_code} | len={len(r.text)} | hit={q.lower() in r.text.lower()}")
-        except Exception as e:
-            lines.append(f"{ep} -> ERR: {e}")
-    bot.reply_to(m, "\n".join(lines))
-
-
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
 def on_search(m):
     query = m.text.strip()
+    if not _guard_force_sub(m.from_user.id, m.chat.id, f"q:{query}", reply_to_id=m.message_id):
+        return
     wait = bot.reply_to(m, f"Searching <b>{query}</b>...")
     items = live_search(query)
     if not items:
@@ -553,43 +543,88 @@ def on_search(m):
 
 @bot.callback_query_handler(func=lambda c: True)
 def on_cb(c):
-    parts = c.data.split("|")
+    data = c.data or ""
+    if data == "retry_fsub":
+        missing = _check_force_sub(c.from_user.id)
+        if missing:
+            bot.answer_callback_query(c.id, "Pehle dono channels join karo.", show_alert=True)
+            return
+        bot.answer_callback_query(c.id, "Verified!")
+        pending = PENDING_ACTION.pop(c.from_user.id, None)
+        if pending and pending.startswith("q:"):
+            q = pending[2:]
+            items = live_search(q)
+            skey = _key(f"s|{q.lower()}|{time.time()}")
+            SEARCH_CACHE[skey] = {"ts": time.time(), "query": q, "items": items}
+            kb = InlineKeyboardMarkup(row_width=1)
+            for i, it in enumerate(items):
+                kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"open|{skey}|{i}"))
+            bot.send_message(c.message.chat.id, f"<b>{q}</b>", reply_markup=kb)
+        return
+
+    parts = data.split("|")
     cmd = parts[0]
 
     if cmd == "open":
         _, skey, idx = parts
-        items = SEARCH_CACHE.get(skey, {}).get("items", [])
-        idx = int(idx)
-        if idx >= len(items):
+        action_str = f"open|{skey}|{idx}"
+        if not _guard_force_sub(c.from_user.id, c.message.chat.id, action_str):
+            return
+        _send_card_for_item(c.message.chat.id, c.message.message_id, skey, int(idx))
+
+    elif cmd == "qual":
+        _, pkey, skey = parts
+        post = POST_CACHE.get(pkey)
+        if not post:
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
-        post = scrape_card(items[idx]["url"])
-        kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"dl|{post['key']}"))
-        kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"back|{skey}"))
-        try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
-        except Exception:
-            pass
-        if post["thumb"]:
-            try:
-                bot.send_photo(c.message.chat.id, post["thumb"], caption=f"<b>{post['title']}</b>", reply_markup=kb)
-                return
-            except Exception:
-                pass
-        bot.send_message(c.message.chat.id, f"<b>{post['title']}</b>", reply_markup=kb)
+        options = scrape_qualities(post["protector_url"])
+        qcache_id = _key(f"qlist|{pkey}")
+        QUAL_CACHE[qcache_id] = options
 
-    elif cmd == "dl":
-        _, pkey = parts
+        kb = InlineKeyboardMarkup(row_width=1)
+        for idx, (label, _) in enumerate(options):
+            kb.add(InlineKeyboardButton(f"📦 {label}", callback_data=f"srv|{pkey}|{qcache_id}|{idx}"))
+        if not options:
+            kb.add(InlineKeyboardButton("⬇️ Open", url=post["protector_url"]))
+        kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"card|{pkey}|{skey}"))
+
+        if c.message.photo:
+            bot.edit_message_caption(f"<b>{post['title']}</b>\nQuality / Size:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+        else:
+            bot.edit_message_text(f"<b>{post['title']}</b>\nQuality / Size:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+
+    elif cmd == "srv":
+        _, pkey, qcache_id, idx = parts
+        post = POST_CACHE.get(pkey)
+        options = QUAL_CACHE.get(qcache_id, [])
+        idx = int(idx)
+        if not post or idx >= len(options):
+            bot.answer_callback_query(c.id, "Dobara search karo.")
+            return
+        q_label, q_url = options[idx]
+        servers = scrape_final_servers(q_url)
+
+        kb = InlineKeyboardMarkup(row_width=1)
+        for label, href in servers:
+            if href.startswith(("http://", "https://", "tg://")):
+                kb.add(InlineKeyboardButton(label, url=href))
+        kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
+
+        txt = f"<b>{post['title']}</b>\n{q_label}"
+        if c.message.photo:
+            bot.edit_message_caption(txt, c.message.chat.id, c.message.message_id, reply_markup=kb)
+        else:
+            bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, reply_markup=kb)
+
+    elif cmd == "card":
+        _, pkey, _ = parts
         post = POST_CACHE.get(pkey)
         if not post:
             bot.answer_callback_query(c.id, "Dobara search karo.")
             return
         kb = InlineKeyboardMarkup(row_width=1)
-        for label, href in post["actions"]:
-            kb.add(InlineKeyboardButton(label, url=href))
-        if not post["actions"]:
-            kb.add(InlineKeyboardButton("⬇️ Download", url=post["url"]))
+        kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"qual|{pkey}|0"))
         if c.message.photo:
             bot.edit_message_caption(f"<b>{post['title']}</b>", c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
@@ -624,6 +659,5 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    _start_background_index()
     threading.Thread(target=run_bot, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
