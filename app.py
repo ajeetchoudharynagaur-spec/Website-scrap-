@@ -28,6 +28,10 @@ FORCE_CHANNELS = [c for c in (FORCE_CH_1, FORCE_CH_2) if c]
 
 TG_FILE_BOT = os.getenv("TG_FILE_BOT", "filesdlb_bot").strip().lstrip("@")
 
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or "0")
+WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL", "60"))
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+
 CROP_TOP_PCT = float(os.getenv("CROP_TOP_PCT", "0.10"))
 CROP_BOT_PCT = float(os.getenv("CROP_BOT_PCT", "0.10"))
 
@@ -57,6 +61,19 @@ URL_STORE = {}
 PENDING_ACTION = {}
 ARCHIVE_INDEX = {"ts": 0.0, "items": [], "building": False}
 INDEX_LOCK = threading.Lock()
+
+SEEN_URLS = set()
+WATCH_LOCK = threading.Lock()
+WATCH_STATS = {"last_check": 0.0, "last_new": 0, "runs": 0}
+_MONGO_COL = None
+
+if MONGO_URI:
+    try:
+        from pymongo import MongoClient
+        _mclient = MongoClient(MONGO_URI, serverSelectionTimeoutMS=4000)
+        _MONGO_COL = _mclient["website_scrap_watcher"]["seen_urls"]
+    except Exception:
+        _MONGO_COL = None
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
@@ -179,13 +196,18 @@ def _guard_force_sub(user_id: int, chat_id: int, action_data: str, reply_to_id: 
     if not missing:
         return True
     PENDING_ACTION[user_id] = action_data
-    msg = "Aage badhne se pehle dono channels join karo."
+    msg = "🔒 <b>Access Locked</b>\nPlease join both required channels below to continue."
     kb = _force_sub_markup(missing, retry_data="retry_fsub")
     if reply_to_id:
         bot.send_message(chat_id, msg, reply_to_message_id=reply_to_id, reply_markup=kb)
     else:
         bot.send_message(chat_id, msg, reply_markup=kb)
     return False
+
+
+def _download_now_button(url: str, pulse: bool = False) -> InlineKeyboardButton:
+    label = "⚡⬇️ Download Now" if pulse else "⬇️ Download Now"
+    return InlineKeyboardButton(label, url=url)
 
 
 def to_tg_deep_link(url: str) -> str:
@@ -615,7 +637,7 @@ def _is_allowed_1080_quality(label: str) -> bool:
     return any(x in low for x in ("480p", "720p", "1080p", "hd", "hevc", "mb", "gb", "download"))
 
 
-def scrape_card(post_url: str) -> dict:
+def scrape_card(post_url: str, fallback_title: str = "") -> dict:
     _cleanup()
     pkey = _key(post_url)
     URL_STORE[pkey] = post_url
@@ -627,7 +649,8 @@ def scrape_card(post_url: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
 
     h = soup.select_one("h1") or soup.title
-    title = _clean_title(h.get_text(" ", strip=True) if h else post_url.rstrip("/").split("/")[-1].replace("-", " "))
+    scraped_title = _clean_title(h.get_text(" ", strip=True) if h else "")
+    title = _clean_title(fallback_title) if (fallback_title and scraped_title in ("Movie", "Title")) else (scraped_title or _clean_title(fallback_title))
 
     og = soup.select_one("meta[property='og:image']")
     img = soup.select_one("article img[src], .post-body img[src], .entry-content img[src], main img[src]")
@@ -768,6 +791,141 @@ def silent_cut_to_telegram(qual_url: str) -> list[str]:
     return final_links
 
 
+# ================= LIVE WEBSITE WATCHER (ADMIN DM ONLY) =================
+def _load_seen_urls() -> set[str]:
+    loaded = set()
+    if _MONGO_COL is not None:
+        try:
+            for doc in _MONGO_COL.find({}, {"_id": 1}):
+                loaded.add(doc["_id"])
+        except Exception:
+            pass
+    return loaded
+
+
+def _save_seen_url(url: str):
+    if _MONGO_COL is not None:
+        try:
+            _MONGO_COL.update_one({"_id": url}, {"$set": {"ts": time.time()}}, upsert=True)
+        except Exception:
+            pass
+
+
+def _fetch_latest_uploads() -> list[dict]:
+    found = []
+    seen_local = set()
+
+    def push(title: str, href: str):
+        if not _is_http(href) or not _same_host(href) or _is_asset(href) or href in seen_local:
+            return
+        clean = _clean_title(title)
+        if _is_junk(clean, href):
+            return
+        if not MEDIA_RE.search(clean) and not MEDIA_RE.search(href):
+            return
+        seen_local.add(href)
+        found.append({"title": clean, "url": href})
+
+    for feed_url in (
+        f"{SITE_BASE}/feed/",
+        f"{SITE_BASE}/feeds/posts/default?alt=rss",
+        f"{SITE_BASE}/sitemap.xml",
+        f"{SITE_BASE}/post-sitemap.xml",
+    ):
+        txt, _ = _fetch(feed_url, "GET", timeout=8)
+        if not txt:
+            continue
+        _, entries = _parse_xml(txt)
+        for ent in entries[:25]:
+            push(ent["title"], ent["url"])
+        if found:
+            break
+
+    home_html, _ = _fetch(SITE_BASE + "/", "GET", timeout=8)
+    if home_html:
+        soup = BeautifulSoup(home_html, "html.parser")
+        for bad in soup.select("header, nav, footer, script, style, noscript, iframe"):
+            bad.decompose()
+        for a in soup.select("article a[href], h2 a[href], h3 a[href], .post a[href], .movie a[href]")[:30]:
+            href = urljoin(SITE_BASE + "/", (a.get("href") or "").strip())
+            push(a.get_text(" ", strip=True), href)
+
+    return found[:25]
+
+
+def _notify_admin_new_upload(item: dict):
+    if not ADMIN_ID:
+        return
+    post = scrape_card(item["url"], fallback_title=item.get("title", ""))
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"qual|{post['key']}|0"))
+    kb.add(InlineKeyboardButton("🔗 Open Post", url=post["url"]))
+    caption = f"🆕 <b>New Upload Detected</b>\n🎬 <b>{post['title']}</b>"
+    if post["cropped_thumb"]:
+        try:
+            bot.send_photo(ADMIN_ID, io.BytesIO(post["cropped_thumb"]), caption=caption, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    try:
+        bot.send_message(ADMIN_ID, caption, reply_markup=kb)
+    except Exception:
+        pass
+
+
+def _run_watch_check(seed_only: bool = False) -> int:
+    latest = _fetch_latest_uploads()
+    new_items = []
+    with WATCH_LOCK:
+        if seed_only and not SEEN_URLS:
+            for it in latest:
+                SEEN_URLS.add(it["url"])
+                _save_seen_url(it["url"])
+            WATCH_STATS["last_check"] = time.time()
+            WATCH_STATS["last_new"] = 0
+            WATCH_STATS["runs"] += 1
+            return 0
+        for it in latest:
+            if it["url"] not in SEEN_URLS:
+                SEEN_URLS.add(it["url"])
+                new_items.append(it)
+        WATCH_STATS["last_check"] = time.time()
+        WATCH_STATS["last_new"] = len(new_items)
+        WATCH_STATS["runs"] += 1
+
+    for it in reversed(new_items[:8]):
+        _notify_admin_new_upload(it)
+        _save_seen_url(it["url"])
+        time.sleep(1.0)
+    return len(new_items)
+
+
+def _watch_loop():
+    if not ADMIN_ID:
+        return
+    with WATCH_LOCK:
+        SEEN_URLS.update(_load_seen_urls())
+        first_run = len(SEEN_URLS) == 0
+    try:
+        _run_watch_check(seed_only=first_run)
+    except Exception:
+        pass
+
+    while True:
+        time.sleep(max(30, WATCH_INTERVAL))
+        try:
+            _run_watch_check(seed_only=False)
+        except Exception:
+            pass
+
+
+def _start_upload_watcher():
+    if not ADMIN_ID:
+        return
+    threading.Thread(target=_watch_loop, daemon=True).start()
+# ========================================================================
+
+
 def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
     done = threading.Event()
     result_box = {"items": []}
@@ -781,7 +939,7 @@ def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
     sec = 1
     while not done.wait(timeout=1.0):
         try:
-            bot.edit_message_text(f"Searching <b>{query}</b>... ({sec}s)", chat_id, edit_msg_id)
+            bot.edit_message_text(f"🔎 Searching <b>{query}</b>... ({sec}s)", chat_id, edit_msg_id)
         except Exception:
             pass
         sec += 1
@@ -790,7 +948,11 @@ def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
 
     items = result_box["items"]
     if not items:
-        bot.edit_message_text("Kuch nahi mila.", chat_id, edit_msg_id)
+        bot.edit_message_text(
+            f"❌ No results found for <b>{query}</b>.\nTry checking the spelling or search another title.",
+            chat_id,
+            edit_msg_id,
+        )
         return
 
     skey = _key(f"s|{query.lower()}|{time.time()}")
@@ -799,15 +961,16 @@ def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
     kb = InlineKeyboardMarkup(row_width=1)
     for i, it in enumerate(items):
         kb.add(InlineKeyboardButton(f"🎬 {it['title'][:55]}", callback_data=f"open|{skey}|{i}"))
-    bot.edit_message_text(f"<b>{query}</b>", chat_id, edit_msg_id, reply_markup=kb)
+    bot.edit_message_text(f"🎬 <b>Results for:</b> {query}", chat_id, edit_msg_id, reply_markup=kb)
 
 
 def _send_card_for_item(chat_id: int, message_id: int, skey: str, idx: int):
     items = SEARCH_CACHE.get(skey, {}).get("items", [])
     if idx >= len(items):
-        bot.send_message(chat_id, "Dobara search karo.")
+        bot.send_message(chat_id, "⚠️ Session expired. Please search the title again.")
         return
-    post = scrape_card(items[idx]["url"])
+    entry = items[idx]
+    post = scrape_card(entry["url"], fallback_title=entry.get("title", ""))
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"qual|{post['key']}|{skey}"))
     kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"back|{skey}"))
@@ -817,23 +980,53 @@ def _send_card_for_item(chat_id: int, message_id: int, skey: str, idx: int):
         pass
     if post["cropped_thumb"]:
         try:
-            bot.send_photo(chat_id, io.BytesIO(post["cropped_thumb"]), caption=f"<b>{post['title']}</b>", reply_markup=kb)
+            bot.send_photo(chat_id, io.BytesIO(post["cropped_thumb"]), caption=f"🎬 <b>{post['title']}</b>", reply_markup=kb)
             return
         except Exception:
             pass
-    bot.send_message(chat_id, f"<b>{post['title']}</b>", reply_markup=kb)
+    bot.send_message(chat_id, f"🎬 <b>{post['title']}</b>", reply_markup=kb)
 
 
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
-    bot.reply_to(m, "Naam bhejo.")
+    welcome = (
+        "🎬 <b>Welcome to Movies Hub</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Search any <b>Movie</b> or <b>Web Series</b> by sending its name.\n"
+        "• Fast quality selection (up to 1080p)\n"
+        "• Direct Telegram handoff\n\n"
+        "👇 <i>Send a movie or web series title to get started.</i>"
+    )
+    bot.reply_to(m, welcome)
 
 
 @bot.message_handler(commands=["reindex"])
 def cmd_reindex(m):
-    wait = bot.reply_to(m, "Syncing...")
+    wait = bot.reply_to(m, "🔄 Syncing catalog...")
     items = build_archive_index(force=True)
-    bot.edit_message_text(f"Done: {len(items)}", wait.chat.id, wait.message_id)
+    bot.edit_message_text(f"✅ Synced: <b>{len(items)}</b> titles.", wait.chat.id, wait.message_id)
+
+
+@bot.message_handler(commands=["checkwatch"])
+def cmd_checkwatch(m):
+    if ADMIN_ID and m.from_user.id != ADMIN_ID:
+        return
+    bot.reply_to(
+        m,
+        f"Watcher: {'ON' if ADMIN_ID else 'OFF (ADMIN_ID missing)'}\n"
+        f"Interval: {max(30, WATCH_INTERVAL)}s\n"
+        f"Seen URLs: {len(SEEN_URLS)}\n"
+        f"Runs: {WATCH_STATS['runs']} | Last new: {WATCH_STATS['last_new']}",
+    )
+
+
+@bot.message_handler(commands=["watchnow"])
+def cmd_watchnow(m):
+    if ADMIN_ID and m.from_user.id != ADMIN_ID:
+        return
+    wait = bot.reply_to(m, "Checking for new uploads...")
+    cnt = _run_watch_check(seed_only=False)
+    bot.edit_message_text(f"✅ New alerts sent to Admin: <b>{cnt}</b>", wait.chat.id, wait.message_id)
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
@@ -841,7 +1034,7 @@ def on_search(m):
     query = m.text.strip()
     if not _guard_force_sub(m.from_user.id, m.chat.id, f"q:{query}", reply_to_id=m.message_id):
         return
-    wait = bot.reply_to(m, f"Searching <b>{query}</b>... (0s)")
+    wait = bot.reply_to(m, f"🔎 Searching <b>{query}</b>... (0s)")
     _send_search_with_timer(m.chat.id, query, wait.message_id)
 
 
@@ -851,7 +1044,7 @@ def on_cb(c):
     if data == "retry_fsub":
         missing = _check_force_sub(c.from_user.id)
         if missing:
-            bot.answer_callback_query(c.id, "Pehle dono channels join karo.", show_alert=True)
+            bot.answer_callback_query(c.id, "Please join both channels first.", show_alert=True)
             return
         bot.answer_callback_query(c.id, "Verified!")
         try:
@@ -861,7 +1054,7 @@ def on_cb(c):
         pending = PENDING_ACTION.pop(c.from_user.id, None)
         if pending and pending.startswith("q:"):
             q = pending[2:]
-            wait = bot.send_message(c.message.chat.id, f"Searching <b>{q}</b>... (0s)")
+            wait = bot.send_message(c.message.chat.id, f"🔎 Searching <b>{q}</b>... (0s)")
             _send_search_with_timer(c.message.chat.id, q, wait.message_id)
         elif pending and pending.startswith("open|"):
             _, skey, idx = pending.split("|")
@@ -881,7 +1074,7 @@ def on_cb(c):
         _, pkey, skey = parts
         post = POST_CACHE.get(pkey) or (scrape_card(URL_STORE[pkey]) if pkey in URL_STORE else None)
         if not post:
-            bot.answer_callback_query(c.id, "Dobara search karo.")
+            bot.answer_callback_query(c.id, "Please search again.")
             return
         options = scrape_qualities(post["protector_url"])
         qcache_id = _key(f"qlist|{pkey}")
@@ -892,13 +1085,14 @@ def on_cb(c):
             ukey = _remember_url(q_url)
             kb.add(InlineKeyboardButton(f"📦 {label}", callback_data=f"srv|{pkey}|{ukey}|{idx}"))
         if not options:
-            kb.add(InlineKeyboardButton("⬇️ Download Now", url=post["protector_url"]))
+            kb.add(_download_now_button(post["protector_url"], pulse=True))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"card|{pkey}|{skey}"))
 
+        text = f"🎬 <b>{post['title']}</b>\nSelect Quality / Size:"
         if c.message.photo:
-            bot.edit_message_caption(f"<b>{post['title']}</b>\nQuality / Size:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(text, c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
-            bot.edit_message_text(f"<b>{post['title']}</b>\nQuality / Size:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_text(text, c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "srv":
         _, pkey, ukey, idx = parts
@@ -910,7 +1104,7 @@ def on_cb(c):
             if i < len(opts):
                 q_url = opts[i][1]
         if not q_url:
-            bot.answer_callback_query(c.id, "Link refresh karo.")
+            bot.answer_callback_query(c.id, "Please refresh the link.")
             return
 
         title = post["title"] if post else "Movie"
@@ -918,10 +1112,10 @@ def on_cb(c):
 
         kb = InlineKeyboardMarkup(row_width=1)
         for target in tg_links:
-            kb.add(InlineKeyboardButton("⬇️ Download Now", url=target))
+            kb.add(_download_now_button(target, pulse=True))
         kb.add(InlineKeyboardButton("⬅️ Back", callback_data=f"qual|{pkey}|0"))
 
-        caption = f"<b>{title}</b>"
+        caption = f"🎬 <b>{title}</b>"
         if c.message.photo:
             bot.edit_message_caption(caption, c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
@@ -931,20 +1125,20 @@ def on_cb(c):
         _, pkey, _ = parts
         post = POST_CACHE.get(pkey) or (scrape_card(URL_STORE[pkey]) if pkey in URL_STORE else None)
         if not post:
-            bot.answer_callback_query(c.id, "Dobara search karo.")
+            bot.answer_callback_query(c.id, "Please search again.")
             return
         kb = InlineKeyboardMarkup(row_width=1)
         kb.add(InlineKeyboardButton("⬇️ Download", callback_data=f"qual|{pkey}|0"))
         if c.message.photo:
-            bot.edit_message_caption(f"<b>{post['title']}</b>", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(f"🎬 <b>{post['title']}</b>", c.message.chat.id, c.message.message_id, reply_markup=kb)
         else:
-            bot.edit_message_text(f"<b>{post['title']}</b>", c.message.chat.id, c.message.message_id, reply_markup=kb)
+            bot.edit_message_text(f"🎬 <b>{post['title']}</b>", c.message.chat.id, c.message.message_id, reply_markup=kb)
 
     elif cmd == "back":
         _, skey = parts
         sdata = SEARCH_CACHE.get(skey)
         if not sdata:
-            bot.answer_callback_query(c.id, "Dobara search karo.")
+            bot.answer_callback_query(c.id, "Please search again.")
             return
         kb = InlineKeyboardMarkup(row_width=1)
         for i, it in enumerate(sdata["items"]):
@@ -953,7 +1147,7 @@ def on_cb(c):
             bot.delete_message(c.message.chat.id, c.message.message_id)
         except Exception:
             pass
-        bot.send_message(c.message.chat.id, f"<b>{sdata['query']}</b>", reply_markup=kb)
+        bot.send_message(c.message.chat.id, f"🎬 <b>Results for:</b> {sdata['query']}", reply_markup=kb)
 
 
 app = Flask(__name__)
@@ -970,5 +1164,6 @@ def run_bot():
 
 if __name__ == "__main__":
     _start_background_index()
+    _start_upload_watcher()
     threading.Thread(target=run_bot, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
