@@ -1,5 +1,5 @@
-pyTelegramBotAPI
 requests
 beautifulsoup4
 flask
-Pillow
+pyTelegramBotAPI
+gunicorn
