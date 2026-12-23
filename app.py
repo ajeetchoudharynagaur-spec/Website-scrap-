@@ -27,6 +27,7 @@ FORCE_CH_2 = os.getenv("FORCE_CH_2", "@backup_channel26").strip()
 FORCE_CHANNELS = [c for c in (FORCE_CH_1, FORCE_CH_2) if c]
 
 TG_FILE_BOT = os.getenv("TG_FILE_BOT", "filesdlb_bot").strip().lstrip("@")
+MASK_BASE_HOST = urlparse(os.getenv("MASK_BASE_URL", "").strip()).netloc.lower()
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or "0")
 WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL", "60"))
@@ -98,6 +99,16 @@ MEDIA_RE = re.compile(
 TG_EXTRACT_RE = re.compile(
     r"(?:https?://(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]+)(?:\?[^\s'\"<>]*start=([A-Za-z0-9_\-]+))?|"
     r"tg://resolve\?[^\s'\"<>]*domain=([A-Za-z0-9_]+)(?:&amp;|&)?(?:start=([A-Za-z0-9_\-]+))?)",
+    re.I,
+)
+
+HOST_ID_PATH_RE = re.compile(
+    r"/(?:cloud|drive|file|f|dl|v|view|share|watch|get|d|s|m|link|open|stream|fetch|id|token|code)/([A-Za-z0-9_\-]{4,})",
+    re.I,
+)
+
+TG_SIGNAL_RE = re.compile(
+    r"(?:t\.me/|telegram\.me/|telegram\.dog/|tg://resolve|telegram\s*file|filesdl)",
     re.I,
 )
 
@@ -632,9 +643,27 @@ def _is_allowed_1080_quality(label: str) -> bool:
     if m:
         val = float(m.group(1))
         unit = m.group(2)
-        if unit == "gb" and val > 4.5:
+        if unit == "gb" and val > 4.0:
             return False
     return any(x in low for x in ("480p", "720p", "1080p", "hd", "hevc", "mb", "gb", "download"))
+
+
+def _quality_sort_key(item: tuple[str, str]):
+    label = (item[0] or "").lower()
+    res_rank = 99
+    if "480p" in label:
+        res_rank = 1
+    elif "720p" in label:
+        res_rank = 2 if ("hevc" in label or "x265" in label) else 3
+    elif "1080p" in label:
+        res_rank = 4 if ("hevc" in label or "x265" in label) else 5
+
+    size_mb = 999999.0
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(gb|mb)", label)
+    if m:
+        val = float(m.group(1))
+        size_mb = val * 1024.0 if m.group(2) == "gb" else val
+    return (res_rank, size_mb, label)
 
 
 def scrape_card(post_url: str, fallback_title: str = "") -> dict:
@@ -713,6 +742,7 @@ def scrape_qualities(protector_url: str) -> list[tuple[str, str]]:
                 seen.add(href)
                 options.append((label[:50], href))
 
+    options.sort(key=_quality_sort_key)
     QUAL_CACHE[qkey] = {"ts": time.time(), "items": options[:10]}
     return QUAL_CACHE[qkey]["items"]
 
@@ -743,8 +773,70 @@ def _extract_tg_only(html: str, base_url: str) -> list[str]:
 
 
 def _extract_cloud_code(url: str) -> str | None:
-    m = re.search(r"/cloud/([A-Za-z0-9_\-]+)", url or "")
-    return m.group(1) if m else None
+    if not url:
+        return None
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if MASK_BASE_HOST and host == MASK_BASE_HOST and parsed.path.startswith("/d/"):
+        return None
+    m = HOST_ID_PATH_RE.search(url)
+    if m:
+        return m.group(1)
+    qs = parse_qs(parsed.query)
+    for k in ("id", "file", "code", "token", "start"):
+        vals = qs.get(k)
+        if vals and re.fullmatch(r"[A-Za-z0-9_\-]{4,}", vals[0]):
+            return vals[0]
+    return None
+
+
+def _quick_has_telegram_file(qual_url: str) -> bool:
+    if not _is_http(qual_url):
+        return False
+    if _extract_tg_only(qual_url, qual_url):
+        return True
+    parsed = urlparse(qual_url)
+    candidates = [qual_url]
+    if "filesdl" in parsed.netloc.lower() and parsed.path:
+        candidates.extend([
+            f"https://new8.filesdl.top{parsed.path}",
+            f"https://new6.filesdl.top{parsed.path}",
+        ])
+    for cand in candidates[:2]:
+        html, landed = _resolve_double_redirect(cand, max_hops=3)
+        if html and TG_SIGNAL_RE.search(html):
+            return True
+        if _extract_tg_only(html or "", landed) or _extract_cloud_code(landed):
+            return True
+    return False
+
+
+def filter_telegram_ready_qualities(options: list[tuple[str, str]], max_check: int = 5) -> list[tuple[str, str]]:
+    if not options:
+        return []
+    head = options[:max_check]
+    tail = options[max_check:]
+
+    verified = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fmap = {pool.submit(_quick_has_telegram_file, u): (lbl, u) for (lbl, u) in head}
+        for fut in as_completed(fmap, timeout=5.0):
+            lbl, u = fmap[fut]
+            try:
+                if fut.result():
+                    verified.append((lbl, u))
+            except Exception:
+                pass
+
+    if not verified:
+        return options[:6]
+
+    verified.sort(key=_quality_sort_key)
+    seen_urls = {u for _, u in verified}
+    for lbl, u in tail:
+        if u not in seen_urls and len(verified) < 8:
+            verified.append((lbl, u))
+    return verified
 
 
 def silent_cut_to_telegram(qual_url: str) -> list[str]:
@@ -759,6 +851,7 @@ def silent_cut_to_telegram(qual_url: str) -> list[str]:
     candidates = [qual_url]
     if "filesdl" in parsed.netloc.lower() and parsed.path:
         candidates.extend([
+            f"https://new8.filesdl.top{parsed.path}",
             f"https://new6.filesdl.top{parsed.path}",
             f"https://new1.filesdl.in{parsed.path}",
         ])
@@ -768,9 +861,10 @@ def silent_cut_to_telegram(qual_url: str) -> list[str]:
             html, landed = _resolve_double_redirect(cand, max_hops=6)
             if html:
                 for u in _extract_tg_only(html, landed):
-                    if u not in seen:
-                        seen.add(u)
-                        links.append(u)
+                    deep = to_tg_deep_link(u)
+                    if deep not in seen:
+                        seen.add(deep)
+                        links.append(deep)
             if links:
                 break
         if links:
@@ -923,7 +1017,6 @@ def _start_upload_watcher():
     if not ADMIN_ID:
         return
     threading.Thread(target=_watch_loop, daemon=True).start()
-# ========================================================================
 
 
 def _send_search_with_timer(chat_id: int, query: str, edit_msg_id: int):
@@ -1077,6 +1170,7 @@ def on_cb(c):
             bot.answer_callback_query(c.id, "Please search again.")
             return
         options = scrape_qualities(post["protector_url"])
+        options = filter_telegram_ready_qualities(options, max_check=5)
         qcache_id = _key(f"qlist|{pkey}")
         QUAL_CACHE[qcache_id] = {"ts": time.time(), "items": options, "title": post["title"]}
 
