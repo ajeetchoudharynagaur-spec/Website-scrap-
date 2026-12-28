@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 SITE_BASE = os.getenv("SITE_BASE", "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "20"))
+MAX_PAGES = int(os.getenv("MAX_PAGES", "60"))
 
 FORCE_CH_1 = os.getenv("FORCE_CH_1", "@NewHindiMovies_WebSeries26").strip()
 FORCE_CH_2 = os.getenv("FORCE_CH_2", "@backup_channel26").strip()
@@ -233,15 +233,21 @@ def _fetch(
 ) -> tuple[str | None, str]:
     sess = client or SESSION
     headers = {"Referer": referer} if referer else None
-    try:
-        if method.upper() == "POST":
-            r = sess.post(url, params=params, data=data, headers=headers, timeout=timeout, allow_redirects=True)
-        else:
-            r = sess.get(url, params=params, headers=headers, timeout=timeout, allow_redirects=True)
-        if r.status_code == 200 and r.text:
-            return r.text, r.url
-    except Exception:
-        pass
+    for attempt in range(2):
+        try:
+            if method.upper() == "POST":
+                r = sess.post(url, params=params, data=data, headers=headers, timeout=timeout, allow_redirects=True)
+            else:
+                r = sess.get(url, params=params, headers=headers, timeout=timeout, allow_redirects=True)
+            if r.status_code == 200 and r.text:
+                return r.text, r.url
+            if r.status_code in (403, 429, 503) and attempt == 0:
+                time.sleep(0.5)
+                continue
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
     return None, url
 
 
@@ -352,7 +358,7 @@ def _score(query: str, title: str, url: str) -> float:
             hits += 1
         else:
             best = max((SequenceMatcher(None, tok, w).ratio() for w in words), default=0.0)
-            if best >= 0.78:
+            if best >= 0.75:
                 score += best * 40.0
                 hits += 1
 
@@ -394,7 +400,7 @@ def _extract_results(html: str, base_url: str, variants: list[str], out: dict):
         if _is_junk(title, href):
             continue
         sc = max(_score(v, title, href) for v in variants)
-        if sc >= 35.0 and (href not in out or sc > out[href]["score"]):
+        if sc >= 25.0 and (href not in out or sc > out[href]["score"]):
             out[href] = {"title": title, "url": href, "score": sc}
 
 
@@ -446,6 +452,7 @@ def build_archive_index(force: bool = False):
     for sx in (
         f"{SITE_BASE}/feed/",
         f"{SITE_BASE}/feeds/posts/default?alt=rss",
+        f"{SITE_BASE}/feeds/posts/default?max-results=500",
         f"{SITE_BASE}/sitemap_index.xml",
         f"{SITE_BASE}/sitemap.xml",
         f"{SITE_BASE}/post-sitemap.xml",
@@ -457,7 +464,7 @@ def build_archive_index(force: bool = False):
         for ent in entries:
             add(ent["title"], ent["url"])
         for loc in locs:
-            if loc.endswith(".xml") and len(sub_maps) < 8:
+            if loc.endswith(".xml") and len(sub_maps) < 12:
                 sub_maps.append(loc)
             elif _is_http(loc):
                 add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
@@ -503,7 +510,7 @@ def build_archive_index(force: bool = False):
     with INDEX_LOCK:
         if items:
             ARCHIVE_INDEX["ts"] = time.time()
-            ARCHIVE_INDEX["items"] = items[:5000]
+            ARCHIVE_INDEX["items"] = items[:8000]
         ARCHIVE_INDEX["building"] = False
     return ARCHIVE_INDEX["items"]
 
@@ -512,6 +519,26 @@ def _start_background_index():
     if ARCHIVE_INDEX["building"]:
         return
     threading.Thread(target=build_archive_index, kwargs={"force": False}, daemon=True).start()
+
+
+def _fallback_token_matches(query: str, archive: list[dict], limit: int = 8) -> dict:
+    tokens = [t for t in _norm(query).split() if len(t) >= 3]
+    if not tokens:
+        return {}
+    found = {}
+    for it in archive:
+        title = it.get("title") or ""
+        url = it.get("url") or ""
+        if _is_junk(title, url):
+            continue
+        hay = _norm(title + " " + url.replace("-", " "))
+        hits = sum(1 for t in tokens if t in hay)
+        if hits:
+            sc = hits * 12.0 + (10.0 if MEDIA_RE.search(title) else 0.0)
+            if url not in found or sc > found[url]["score"]:
+                found[url] = {"title": title, "url": url, "score": sc}
+    ranked = sorted(found.values(), key=lambda x: x["score"], reverse=True)[:limit]
+    return {r["url"]: r for r in ranked}
 
 
 def live_search(query: str) -> list[dict]:
@@ -538,6 +565,7 @@ def live_search(query: str) -> list[dict]:
             f"{SITE_BASE}/search.php?q={q}",
             f"{SITE_BASE}/?s={q}",
             f"{SITE_BASE}/search?q={q}",
+            f"{SITE_BASE}/search/{q}",
             f"{SITE_BASE}/wp-json/wp/v2/search?search={q}&per_page=10",
             f"{SITE_BASE}/feeds/posts/summary?alt=json&q={q}",
         ):
@@ -563,7 +591,7 @@ def live_search(query: str) -> list[dict]:
                             title = _clean_title(row.get("title") or "")
                             if _is_http(href) and not _is_asset(href):
                                 sc = max(_score(v, title, href) for v in variants)
-                                if sc >= 35.0 and (href not in found or sc > found[href]["score"]):
+                                if sc >= 25.0 and (href not in found or sc > found[href]["score"]):
                                     found[href] = {"title": title, "url": href, "score": sc}
                     elif isinstance(js, dict):
                         for ent in js.get("feed", {}).get("entry", []):
@@ -571,7 +599,7 @@ def live_search(query: str) -> list[dict]:
                             title = _clean_title((ent.get("title") or {}).get("$t") or "")
                             if _is_http(href) and not _is_asset(href):
                                 sc = max(_score(v, title, href) for v in variants)
-                                if sc >= 35.0 and (href not in found or sc > found[href]["score"]):
+                                if sc >= 25.0 and (href not in found or sc > found[href]["score"]):
                                     found[href] = {"title": title, "url": href, "score": sc}
                     continue
                 except Exception:
@@ -584,8 +612,11 @@ def live_search(query: str) -> list[dict]:
 
     for it in archive:
         sc = max(_score(v, it["title"], it["url"]) for v in variants)
-        if sc >= 35.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
+        if sc >= 25.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
             found[it["url"]] = {"title": it["title"], "url": it["url"], "score": sc}
+
+    if not found and archive:
+        found = _fallback_token_matches(query, archive, limit=8)
 
     ranked = sorted(found.values(), key=lambda x: x["score"], reverse=True)[:10]
     items = [{"title": r["title"], "url": r["url"]} for r in ranked]
