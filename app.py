@@ -16,9 +16,13 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-SITE_BASE = os.getenv("SITE_BASE", "").strip().rstrip("/")
+SITE_BASE = os.getenv("SITE_BASE", "https://filmyfly.ml").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "60"))
+# Indexing cap: default 60 archive pages; configurable up to 200.
+try:
+    MAX_PAGES = max(1, min(int(os.getenv("MAX_PAGES", "60")), 200))
+except (TypeError, ValueError):
+    MAX_PAGES = 60
 
 FORCE_CH_1 = os.getenv("FORCE_CH_1", "@NewHindiMovies_WebSeries26").strip()
 FORCE_CH_2 = os.getenv("FORCE_CH_2", "@backup_channel26").strip()
@@ -233,21 +237,15 @@ def _fetch(
 ) -> tuple[str | None, str]:
     sess = client or SESSION
     headers = {"Referer": referer} if referer else None
-    for attempt in range(2):
-        try:
-            if method.upper() == "POST":
-                r = sess.post(url, params=params, data=data, headers=headers, timeout=timeout, allow_redirects=True)
-            else:
-                r = sess.get(url, params=params, headers=headers, timeout=timeout, allow_redirects=True)
-            if r.status_code == 200 and r.text:
-                return r.text, r.url
-            if r.status_code in (403, 429, 503) and attempt == 0:
-                time.sleep(0.5)
-                continue
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.4)
-                continue
+    try:
+        if method.upper() == "POST":
+            r = sess.post(url, params=params, data=data, headers=headers, timeout=timeout, allow_redirects=True)
+        else:
+            r = sess.get(url, params=params, headers=headers, timeout=timeout, allow_redirects=True)
+        if r.status_code == 200 and r.text:
+            return r.text, r.url
+    except Exception:
+        pass
     return None, url
 
 
@@ -358,7 +356,7 @@ def _score(query: str, title: str, url: str) -> float:
             hits += 1
         else:
             best = max((SequenceMatcher(None, tok, w).ratio() for w in words), default=0.0)
-            if best >= 0.75:
+            if best >= 0.78:
                 score += best * 40.0
                 hits += 1
 
@@ -400,7 +398,7 @@ def _extract_results(html: str, base_url: str, variants: list[str], out: dict):
         if _is_junk(title, href):
             continue
         sc = max(_score(v, title, href) for v in variants)
-        if sc >= 25.0 and (href not in out or sc > out[href]["score"]):
+        if sc >= 35.0 and (href not in out or sc > out[href]["score"]):
             out[href] = {"title": title, "url": href, "score": sc}
 
 
@@ -426,6 +424,46 @@ def _parse_xml(xml_text: str):
     return locs, entries
 
 
+def _canonical_site_url(url: str) -> str:
+    """Normalize same-site URLs so tracking params/fragments do not duplicate entries."""
+    try:
+        p = urlparse(url)
+        if p.scheme not in ("http", "https") or not p.netloc:
+            return ""
+        # Preserve functional pagination/search parameters; discard common trackers.
+        query_parts = []
+        for part in p.query.split("&"):
+            if not part:
+                continue
+            key = part.split("=", 1)[0].lower()
+            if key.startswith("utm_") or key in ("utm", "fbclid", "gclid", "ref"):
+                continue
+            query_parts.append(part)
+        query = "&".join(query_parts)
+        path = re.sub(r"/{2,}", "/", p.path or "/")
+        return p._replace(scheme="https", netloc=p.netloc.lower(), path=path,
+                          query=query, fragment="").geturl().rstrip("/") or (SITE_BASE + "/")
+    except Exception:
+        return ""
+
+
+def _is_catalog_post_url(url: str) -> bool:
+    """FilmyFly public post permalink pattern; exclude category/archive/navigation URLs."""
+    try:
+        p = urlparse(url)
+        path = p.path.lower()
+        if not _same_host(url) or _is_asset(url):
+            return False
+        if any(x in path for x in (
+            "/category/", "/tag/", "/page/", "/privacy", "/dmca", "/contact",
+            "/about", "/terms", "/movie-request", "/search"
+        )):
+            return False
+        return ("/movie/" in path and path.endswith(".html")) or path.endswith(".html")
+    except Exception:
+        return False
+
+
 def build_archive_index(force: bool = False):
     now = time.time()
     if not force and ARCHIVE_INDEX["items"] and (now - ARCHIVE_INDEX["ts"]) < INDEX_TTL:
@@ -435,110 +473,136 @@ def build_archive_index(force: bool = False):
         now = time.time()
         if not force and ARCHIVE_INDEX["items"] and (now - ARCHIVE_INDEX["ts"]) < INDEX_TTL:
             return ARCHIVE_INDEX["items"]
+        if ARCHIVE_INDEX["building"]:
+            return ARCHIVE_INDEX["items"]
         ARCHIVE_INDEX["building"] = True
 
     items, seen_urls, seen_pages = [], set(), set()
+    queue = [SITE_BASE + "/"]
+    queued = { _canonical_site_url(SITE_BASE + "/") }
+    pages_crawled = 0
 
     def add(title: str, href: str):
-        if not _is_http(href) or _is_asset(href) or href in seen_urls:
+        canonical = _canonical_site_url(href)
+        if not canonical or canonical in seen_urls or not _is_catalog_post_url(canonical):
             return
         clean = _clean_title(title)
-        if _is_junk(clean, href):
+        if _is_junk(clean, canonical):
             return
-        seen_urls.add(href)
-        items.append({"title": clean, "url": href})
+        seen_urls.add(canonical)
+        items.append({"title": clean, "url": canonical})
 
-    sub_maps = []
-    for sx in (
-        f"{SITE_BASE}/feed/",
-        f"{SITE_BASE}/feeds/posts/default?alt=rss",
-        f"{SITE_BASE}/feeds/posts/default?max-results=500",
-        f"{SITE_BASE}/sitemap_index.xml",
-        f"{SITE_BASE}/sitemap.xml",
-        f"{SITE_BASE}/post-sitemap.xml",
-    ):
-        txt, _ = _fetch(sx, "GET", timeout=7)
-        if not txt:
-            continue
-        locs, entries = _parse_xml(txt)
-        for ent in entries:
-            add(ent["title"], ent["url"])
-        for loc in locs:
-            if loc.endswith(".xml") and len(sub_maps) < 12:
-                sub_maps.append(loc)
-            elif _is_http(loc):
-                add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
+    def enqueue(href: str):
+        canonical = _canonical_site_url(href)
+        if canonical and _same_host(canonical) and canonical not in queued and canonical not in seen_pages:
+            queued.add(canonical)
+            queue.append(canonical)
 
-    for sub in sub_maps:
-        txt, _ = _fetch(sub, "GET", timeout=7)
-        if not txt:
-            continue
-        locs, entries = _parse_xml(txt)
-        for ent in entries:
-            add(ent["title"], ent["url"])
-        for loc in locs:
-            if not loc.endswith(".xml") and _is_http(loc):
-                add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
+    try:
+        # Public XML/feed endpoints first. Some installations expose only a subset.
+        sitemap_candidates = (
+            f"{SITE_BASE}/sitemap.xml",
+            f"{SITE_BASE}/sitemap_index.xml",
+            f"{SITE_BASE}/post-sitemap.xml",
+            f"{SITE_BASE}/feed/",
+            f"{SITE_BASE}/feeds/posts/default?alt=rss",
+        )
+        sub_maps = []
+        for sx in sitemap_candidates:
+            txt, landed = _fetch(sx, "GET", timeout=9)
+            if not txt:
+                continue
+            locs, entries = _parse_xml(txt)
+            for ent in entries:
+                add(ent["title"], ent["url"])
+            for loc in locs:
+                if not _is_http(loc):
+                    continue
+                if loc.lower().endswith(".xml"):
+                    if loc not in sub_maps and len(sub_maps) < 20:
+                        sub_maps.append(loc)
+                else:
+                    add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
 
-    queue = [SITE_BASE + "/"]
-    crawled = 0
-    while queue and crawled < MAX_PAGES:
-        page_url = queue.pop(0)
-        if page_url in seen_pages:
-            continue
-        seen_pages.add(page_url)
-        html, _ = _fetch(page_url, "GET", timeout=7)
-        if not html:
-            continue
-        crawled += 1
-        soup = BeautifulSoup(html, "html.parser")
-        for a in soup.select("article a[href], h2 a[href], h3 a[href], .post a[href], .movie a[href], a[href]"):
-            href = urljoin(page_url, (a.get("href") or "").strip())
-            txt = " ".join(a.get_text(" ", strip=True).split())
-            if _same_host(href) and len(txt) >= 3:
-                add(txt, href)
-        for a in soup.select("a[rel='next'], a.next, .pagination a, .nav-links a, .page-numbers"):
-            t = " ".join(a.get_text(" ", strip=True).lower().split())
-            c = " ".join(a.get("class") or []).lower()
-            r = " ".join(a.get("rel") or []).lower()
-            if "next" in r or "next" in c or t in ("next", "next »", "next page", "older posts", "»", ">"):
-                h = urljoin(page_url, (a.get("href") or "").strip())
-                if _is_http(h) and _same_host(h) and h not in seen_pages:
-                    queue.append(h)
-                    break
+        for sub in sub_maps:
+            txt, _ = _fetch(sub, "GET", timeout=9)
+            if not txt:
+                continue
+            locs, entries = _parse_xml(txt)
+            for ent in entries:
+                add(ent["title"], ent["url"])
+            for loc in locs:
+                if _is_http(loc):
+                    add(loc.rstrip("/").split("/")[-1].replace("-", " "), loc)
 
-    with INDEX_LOCK:
+        # Crawl home, category archives and pagination. FilmyFly uses ?page=N
+        # for its archive pages, so numeric page links are followed explicitly.
+        while queue and pages_crawled < MAX_PAGES:
+            page_url = queue.pop(0)
+            canonical_page = _canonical_site_url(page_url)
+            if not canonical_page or canonical_page in seen_pages:
+                continue
+            seen_pages.add(canonical_page)
+
+            html, landed = _fetch(page_url, "GET", timeout=10)
+            if not html:
+                continue
+            pages_crawled += 1
+            base = landed or page_url
+            soup = BeautifulSoup(html, "html.parser")
+
+            # Extract only same-site catalog post links; external download hosts are
+            # intentionally not part of the public catalog index.
+            for a in soup.select("a[href]"):
+                href = urljoin(base, (a.get("href") or "").strip())
+                label = " ".join(a.get_text(" ", strip=True).split())
+                if _is_catalog_post_url(href) and len(label) >= 3:
+                    add(label, href)
+
+            # Discover category archive pages without indexing them as movie records.
+            for a in soup.select("a[href]"):
+                href = urljoin(base, (a.get("href") or "").strip())
+                label = " ".join(a.get_text(" ", strip=True).split()).lower()
+                path = urlparse(href).path.lower()
+                classes = " ".join(a.get("class") or []).lower()
+                if not _same_host(href) or _is_asset(href):
+                    continue
+                if any(k in label for k in (
+                    "bollywood", "hollywood", "south hindi", "web series",
+                    "animation", "punjabi", "japanese anime", "marvel", "dubbed"
+                )) or "category" in path or "cat-item" in classes:
+                    enqueue(href)
+
+            # Follow rel=next, visible Next/Older links, and numbered page links.
+            for a in soup.select("a[rel~='next'], a.next, .pagination a, .nav-links a, .page-numbers, a[href*='?page='], a[href*='&page=']"):
+                href = urljoin(base, (a.get("href") or "").strip())
+                label = " ".join(a.get_text(" ", strip=True).lower().split())
+                cls = " ".join(a.get("class") or []).lower()
+                rel = " ".join(a.get("rel") or []).lower()
+                if not _same_host(href):
+                    continue
+                is_next = (
+                    "next" in rel or "next" in cls or
+                    label in ("next", "next ❯", "next »", "next page", "older posts", "»", "❯", ">")
+                    or "page=" in urlparse(href).query
+                )
+                if is_next:
+                    enqueue(href)
+
         if items:
+            # Preserve insertion order while applying a defensive hard limit.
+            ARCHIVE_INDEX["items"] = items[:10000]
             ARCHIVE_INDEX["ts"] = time.time()
-            ARCHIVE_INDEX["items"] = items[:8000]
-        ARCHIVE_INDEX["building"] = False
-    return ARCHIVE_INDEX["items"]
+        return ARCHIVE_INDEX["items"]
+    finally:
+        with INDEX_LOCK:
+            ARCHIVE_INDEX["building"] = False
 
 
 def _start_background_index():
     if ARCHIVE_INDEX["building"]:
         return
     threading.Thread(target=build_archive_index, kwargs={"force": False}, daemon=True).start()
-
-
-def _fallback_token_matches(query: str, archive: list[dict], limit: int = 8) -> dict:
-    tokens = [t for t in _norm(query).split() if len(t) >= 3]
-    if not tokens:
-        return {}
-    found = {}
-    for it in archive:
-        title = it.get("title") or ""
-        url = it.get("url") or ""
-        if _is_junk(title, url):
-            continue
-        hay = _norm(title + " " + url.replace("-", " "))
-        hits = sum(1 for t in tokens if t in hay)
-        if hits:
-            sc = hits * 12.0 + (10.0 if MEDIA_RE.search(title) else 0.0)
-            if url not in found or sc > found[url]["score"]:
-                found[url] = {"title": title, "url": url, "score": sc}
-    ranked = sorted(found.values(), key=lambda x: x["score"], reverse=True)[:limit]
-    return {r["url"]: r for r in ranked}
 
 
 def live_search(query: str) -> list[dict]:
@@ -565,7 +629,6 @@ def live_search(query: str) -> list[dict]:
             f"{SITE_BASE}/search.php?q={q}",
             f"{SITE_BASE}/?s={q}",
             f"{SITE_BASE}/search?q={q}",
-            f"{SITE_BASE}/search/{q}",
             f"{SITE_BASE}/wp-json/wp/v2/search?search={q}&per_page=10",
             f"{SITE_BASE}/feeds/posts/summary?alt=json&q={q}",
         ):
@@ -591,7 +654,7 @@ def live_search(query: str) -> list[dict]:
                             title = _clean_title(row.get("title") or "")
                             if _is_http(href) and not _is_asset(href):
                                 sc = max(_score(v, title, href) for v in variants)
-                                if sc >= 25.0 and (href not in found or sc > found[href]["score"]):
+                                if sc >= 35.0 and (href not in found or sc > found[href]["score"]):
                                     found[href] = {"title": title, "url": href, "score": sc}
                     elif isinstance(js, dict):
                         for ent in js.get("feed", {}).get("entry", []):
@@ -599,7 +662,7 @@ def live_search(query: str) -> list[dict]:
                             title = _clean_title((ent.get("title") or {}).get("$t") or "")
                             if _is_http(href) and not _is_asset(href):
                                 sc = max(_score(v, title, href) for v in variants)
-                                if sc >= 25.0 and (href not in found or sc > found[href]["score"]):
+                                if sc >= 35.0 and (href not in found or sc > found[href]["score"]):
                                     found[href] = {"title": title, "url": href, "score": sc}
                     continue
                 except Exception:
@@ -612,11 +675,8 @@ def live_search(query: str) -> list[dict]:
 
     for it in archive:
         sc = max(_score(v, it["title"], it["url"]) for v in variants)
-        if sc >= 25.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
+        if sc >= 35.0 and (it["url"] not in found or sc > found[it["url"]]["score"]):
             found[it["url"]] = {"title": it["title"], "url": it["url"], "score": sc}
-
-    if not found and archive:
-        found = _fallback_token_matches(query, archive, limit=8)
 
     ranked = sorted(found.values(), key=lambda x: x["score"], reverse=True)[:10]
     items = [{"title": r["title"], "url": r["url"]} for r in ranked]
